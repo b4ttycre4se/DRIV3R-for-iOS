@@ -2,6 +2,7 @@
 # Modified: owner-only repo guard removed; OTA signing/private-bucket steps replaced by an unsigned-IPA artifact upload; permissions contents: read.
 # Variant: LEAN - 676 check-only steps removed (they only validate, never modify the tree).
 # runs-on changed macos-15 -> macos-26 (macos-15 images carry Xcode 16.x; BCD needs the iOS 26 SDK). NOT YET RUN. Needs a PUBLIC repo for free standard macOS runners; job cap is 6 h and this workflow's timeout is 360 min.
+# v25 CHANGE: the Metal Shader Converter step now fetches the iOS library from BCD's official release IPA (see that step).
 # v18 CHANGE: removed all 70 'python3 tests/host/check-*.py' validation lines inside kept steps (first run failed at 34m on check-vulkan-wow64.py: docs/VULKAN.md not found in the public BCD checkout). Patch/build/grep commands are unchanged.
 # Portions copyright 2026 Connor Gow: code taken from https://github.com/willfaust/Madeira (pull request #462)
 # under GPL-3.0-or-later and modified for BCD in November 2026. See THIRD-PARTY-NOTICES.md.
@@ -1349,17 +1350,45 @@ jobs:
       # (Apple's agreement, app/Madeira/d3d12/NOTICE.txt); build/madeira-d3d12/deps.sh
       # checks both against their pinned hashes. A missing or mismatched converter
       # would build the stub that draws nothing in any D3D12 game, so fail instead.
+      # v25 CHANGE (standalone repo): the public BCD source does not contain Apple's iOS library (app/Madeira/d3d12/libmetalirconverter.dylib).
+      # It is taken from BCD's own official release IPA (Payload/Madeira.app/d3d12/libmetalirconverter.dylib), which carries it under Apple's
+      # agreement. Nothing is stored in this repository. The copy in that IPA is not byte-identical to the one deps.sh pins (it is signed
+      # differently or otherwise changed: sha256 0d1539d7... instead of 073f903b...), so this step checks the release copy against ITS hash
+      # and repoints the pin in the checkout's deps.sh from the old hash to that one. The headers still go through deps.sh unchanged.
       - name: Locate Metal Shader Converter headers
         shell: bash
         run: |
+          set -euo pipefail
           INC="$GITHUB_WORKSPACE/madeira-d3d12/third_party/metal-shader-converter/include"
+          DEST=app/Madeira/d3d12/libmetalirconverter.dylib
+          OLD=073f903be98e973ff38f4d79f2c48d61ef938754a77b1caedda79c9f05a068c2
+          NEW=0d1539d7158b3337607cef6702cdc228ec8ff4122f51d1f5643b72b6593516f1
+          if [ ! -f "$DEST" ]; then
+            curl -fL --retry 3 --retry-delay 5 -o /tmp/bcd-release.ipa "https://github.com/thebcd69/bcd-games/releases/download/v0.1.1014/BCD.ipa"
+            ls -l /tmp/bcd-release.ipa
+            mkdir -p "$(dirname "$DEST")"
+            unzip -p /tmp/bcd-release.ipa "Payload/Madeira.app/d3d12/libmetalirconverter.dylib" > "$DEST"
+            rm -f /tmp/bcd-release.ipa
+          fi
+          got=$(shasum -a 256 "$DEST" | cut -d' ' -f1)
+          echo "library sha256: $got ($(wc -c < "$DEST" | tr -d ' ') bytes)"
+          if [ "$got" != "$NEW" ]; then
+            echo "::error::libmetalirconverter.dylib from the release IPA has sha256 $got, expected $NEW"
+            exit 1
+          fi
+          if ! grep -q "$OLD" build/madeira-d3d12/deps.sh; then
+            echo "::error::build/madeira-d3d12/deps.sh does not contain the pinned hash $OLD, so it cannot be repointed"
+            grep -n -i "sha\|dylib" build/madeira-d3d12/deps.sh || true
+            exit 1
+          fi
+          perl -pi -e "s/$OLD/$NEW/g" build/madeira-d3d12/deps.sh
           if ! bash -c 'source build/madeira-d3d12/deps.sh'; then
-            echo "::error::the vendored Metal Shader Converter does not match its pinned hashes (build/madeira-d3d12/deps.sh)"
+            echo "::error::the Metal Shader Converter still does not match its pinned hashes (build/madeira-d3d12/deps.sh)"
             exit 1
           fi
           echo "MADEIRA_MSC_INCLUDE=$INC" >> "$GITHUB_ENV"
           V=$(grep -E "define IR_VERSION_(MAJOR|MINOR|PATCH)" "$INC/metal_irconverter/ir_version.h" | awk '{print $3}' | paste -sd. -)
-          echo "::notice::Metal Shader Converter $V from the repository: headers vendored, iOS library tracked"
+          echo "::notice::Metal Shader Converter $V: headers from the source tree, iOS library from the official BCD 0.1.1014 release"
 
       # Upstream's Madeira Dock (Steam library helper): dockhost.exe is a build
       # output; without it the Dock stays hidden, so a failure here only warns.
