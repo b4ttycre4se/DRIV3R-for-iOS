@@ -2,6 +2,7 @@
 # Modified: owner-only repo guard removed; OTA signing/private-bucket steps replaced by an unsigned-IPA artifact upload; permissions contents: read.
 # Variant: LEAN - 676 check-only steps removed (they only validate, never modify the tree).
 # runs-on changed macos-15 -> macos-26 (macos-15 images carry Xcode 16.x; BCD needs the iOS 26 SDK). NOT YET RUN. Needs a PUBLIC repo for free standard macOS runners; job cap is 6 h and this workflow's timeout is 360 min.
+# v55 CHANGE: added the step "DRIV3R first screen (Swift overlay)" after the v40 identity step: the app opens on one DRIV3R screen (finds or imports the game folder, starts it); BCD's own screen stays behind a 2-second press on the title (test builds). Nothing else changed.
 # v40 CHANGE: added the step "DRIV3R overlay (bundle id and app name)" right after checkout: bundle id -> com.bc.driv3rios, display name -> DRIV3R, packaging script updated (its stage_app() rejects any other id), IPA named DRIV3R-0.1.<n>-unsigned.ipa. Everything else is the v26 workflow.
 # v26 CHANGE: runs-on macos-26 -> xcode-27 (GitHub's Xcode 27 runner image, GA 2026-10-15): run 3's Archive failed with 'cannot find type UISceneAccessoryRegistration' (iOS 27 SDK type; the official 0.1.1014 IPA was built with iphoneos27.2).
 # v25 CHANGE: the Metal Shader Converter step now fetches the iOS library from BCD's official release IPA (see that step).
@@ -98,6 +99,251 @@ jobs:
           print("overlay: bundle id", NEW, "| name DRIV3R | applied", datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"))
           PY
           grep -n "com.bc.driv3rios" app/Madeira.xcodeproj/project.pbxproj tools/ota-variants.py
+
+      # DRIV3R FIRST SCREEN (handoff v55), applied right after the identity overlay and BEFORE any build.
+      # Modified BCD files (marked here as GPL-3.0 section 5 requires):
+      #   app/Madeira/BCDAddGameLive.swift - imports SwiftUI/UniformTypeIdentifiers; the DRIV3R screen (DRIV3RFrontEnd) appended at the end
+      #   app/Madeira/ContentView.swift    - BCD's library screen is wrapped: DRIV3RFrontEnd shows first, BCD's screen is its fallback
+      # No new source file is added, so the Xcode project file needs no further edit. Every edit asserts its exact match count.
+      - name: DRIV3R first screen (Swift overlay)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > "$RUNNER_TEMP/DRIV3RFrontEnd.swift" <<'SWIFT'
+          // MARK: - DRIV3R first screen (added by the DRIV3R overlay of the wipport build workflow, 2026-12-19)
+          // Modified BCD Material (GPL-3.0 section 5): this block was appended to BCDAddGameLive.swift by the build workflow.
+          // It replaces BCD's library screen with one DRIV3R screen: it looks in drive_c for the game's program, adds it to the
+          // library, and starts it through the same launch path as Play. BCD's own screen stays reachable by pressing and
+          // holding the title for two seconds (test builds only: JIT setup and error details live there).
+
+          /// Remembers that the game already started once in this run, so that leaving the game does not start it again.
+          enum DRIV3RRun {
+              static var autoStarted = false
+          }
+
+          enum DRIV3RFinder {
+              /// The game's program inside drive_c (at most five folders deep). The Definitive Edition's own program wins
+              /// over the plain Driv3r.exe. Runs off the main thread.
+              static func find() -> URL? {
+                  let root = LibraryModel.drive
+                  guard let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey],
+                                                                    options: [.skipsHiddenFiles]) else { return nil }
+                  var best: URL?
+                  var bestScore = 0
+                  while let item = walker.nextObject() as? URL {
+                      let name = item.lastPathComponent.lowercased()
+                      let isFolder = (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+                      if isFolder {
+                          let system = walker.level == 1 && ["windows", "program files", "program files (x86)", "users", "programdata"].contains(name)
+                          if system || walker.level >= 5 { walker.skipDescendants() }
+                          continue
+                      }
+                      guard name.hasPrefix("driv3r"), name.hasSuffix(".exe") else { continue }
+                      let score = name.contains("definitive") ? 2 : 1
+                      if score > bestScore { best = item; bestScore = score }
+                  }
+                  return best
+              }
+
+              /// Copies the folder the player chose into drive_c under its own name (a number is added if that name is taken).
+              static func copyFolder(from source: URL, into drive: URL) throws -> URL {
+                  let files = FileManager.default
+                  var target = drive.appendingPathComponent(source.lastPathComponent, isDirectory: true)
+                  var number = 2
+                  while files.fileExists(atPath: target.path) {
+                      target = drive.appendingPathComponent("\(source.lastPathComponent) \(number)", isDirectory: true)
+                      number += 1
+                  }
+                  try files.copyItem(at: source, to: target)
+                  return target
+              }
+          }
+
+          enum DRIV3RPhase { case looking, missing, copying, ready }
+
+          @MainActor struct DRIV3RFrontEnd<Fallback: View>: View {
+              let play: (LibraryEntry) -> Void
+              let fallback: () -> Fallback
+              @ObservedObject private var library = LibraryModel.shared
+              @State private var phase: DRIV3RPhase = .looking
+              @State private var program: URL?
+              @State private var note = ""
+              @State private var technical = false
+              @State private var picking = false
+
+              init(play: @escaping (LibraryEntry) -> Void, @ViewBuilder fallback: @escaping () -> Fallback) {
+                  self.play = play
+                  self.fallback = fallback
+              }
+
+              var body: some View {
+                  if technical {
+                      fallback()
+                  } else {
+                      screen
+                  }
+              }
+
+              private var screen: some View {
+                  ZStack {
+                      Color.black.ignoresSafeArea()
+                      VStack(spacing: 22) {
+                          Spacer()
+                          Text("DRIV3R")
+                              .font(.system(size: 54, weight: .heavy))
+                              .tracking(4)
+                              .foregroundStyle(.white)
+                              .onLongPressGesture(minimumDuration: 2) { technical = true }
+                          content
+                          Spacer()
+                      }
+                      .padding(32)
+                      .frame(maxWidth: 520)
+                  }
+                  .preferredColorScheme(.dark)
+                  .task { await look(autoStart: true) }
+                  .fileImporter(isPresented: $picking, allowedContentTypes: [.folder], allowsMultipleSelection: false) { result in
+                      receive(result)
+                  }
+                  .alert("DRIV3R", isPresented: Binding<Bool>(get: { library.error != nil },
+                                                                set: { if !$0 { library.error = nil } })) {
+                      Button("OK", role: .cancel) { library.error = nil }
+                  } message: {
+                      Text(library.error ?? "")
+                  }
+              }
+
+              @ViewBuilder private var content: some View {
+                  switch phase {
+                  case .looking:
+                      ProgressView().tint(.white)
+                      Text("Getting ready").foregroundStyle(.white.opacity(0.7))
+                  case .copying:
+                      ProgressView().tint(.white)
+                      Text("Copying your game files. This can take several minutes. Keep the app open.")
+                          .multilineTextAlignment(.center)
+                          .foregroundStyle(.white.opacity(0.7))
+                  case .missing:
+                      Text("Add your game files to begin.")
+                          .foregroundStyle(.white.opacity(0.85))
+                      if !note.isEmpty {
+                          Text(note).font(.footnote).multilineTextAlignment(.center).foregroundStyle(.red.opacity(0.9))
+                      }
+                      Button("Choose game folder") { picking = true }
+                          .buttonStyle(.borderedProminent).tint(.red)
+                      Button("Check again") { Task { await look(autoStart: false) } }
+                          .foregroundStyle(.white.opacity(0.7))
+                  case .ready:
+                      if library.startingJIT != nil {
+                          ProgressView().tint(.white)
+                          Text("Starting").foregroundStyle(.white.opacity(0.7))
+                      } else {
+                          Button("Play") { start() }
+                              .buttonStyle(.borderedProminent).tint(.red)
+                              .controlSize(.large)
+                      }
+                  }
+              }
+
+              /// Looks for the game; starts it once per run when found.
+              @MainActor private func look(autoStart: Bool) async {
+                  phase = .looking
+                  let found = await Task.detached(priority: .userInitiated) { DRIV3RFinder.find() }.value
+                  guard let found else { phase = .missing; return }
+                  program = found
+                  phase = .ready
+                  if autoStart, !DRIV3RRun.autoStarted, library.current == nil {
+                      try? await Task.sleep(nanoseconds: 800_000_000)   // let the app finish its own start-up first
+                      if library.current == nil { start() }
+                  }
+              }
+
+              /// The library entry for the program: the one already there, else a new one named DRIV3R.
+              @MainActor private func entry(for exe: URL) -> LibraryEntry? {
+                  do {
+                      let found = try LibraryModel.inspect(exe)
+                      if let known = library.entries.first(where: {
+                          $0.desktop != true && $0.steamAppID == nil && $0.relativePath.lowercased() == found.relativePath.lowercased()
+                      }) { return known }
+                      var fresh = found
+                      fresh.title = "DRIV3R"
+                      library.save(fresh)
+                      return library.entries.first(where: { $0.id == fresh.id })
+                  } catch {
+                      library.error = error.localizedDescription
+                      return nil
+                  }
+              }
+
+              @MainActor private func start() {
+                  guard let exe = program, let entry = entry(for: exe) else { return }
+                  DRIV3RRun.autoStarted = true
+                  play(entry)
+              }
+
+              @MainActor private func receive(_ result: Result<[URL], Error>) {
+                  switch result {
+                  case .failure(let error):
+                      note = error.localizedDescription
+                  case .success(let urls):
+                      guard let source = urls.first else { return }
+                      let scoped = source.startAccessingSecurityScopedResource()
+                      let drive = LibraryModel.drive
+                      note = ""
+                      phase = .copying
+                      Task {
+                          let outcome: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
+                              Result { try DRIV3RFinder.copyFolder(from: source, into: drive) }
+                          }.value
+                          if scoped { source.stopAccessingSecurityScopedResource() }
+                          switch outcome {
+                          case .success:
+                              await look(autoStart: true)
+                              if program == nil { note = "The program DRIV3R needs was not found in that folder." }
+                          case .failure(let error):
+                              note = "The files could not be copied: " + error.localizedDescription
+                              phase = .missing
+                          }
+                      }
+                  }
+              }
+          }
+          SWIFT
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          screen = Path(os.environ["RUNNER_TEMP"], "DRIV3RFrontEnd.swift").read_text(encoding="utf-8")
+
+          live = Path("app/Madeira/BCDAddGameLive.swift")
+          text = live.read_text(encoding="utf-8")
+          if "DRIV3R" in text:
+              raise SystemExit("overlay: BCDAddGameLive.swift already holds DRIV3R code")
+          if text.count("import Foundation\n") != 1:
+              raise SystemExit(f"overlay: BCDAddGameLive.swift: expected 1 x import Foundation, found {text.count('import Foundation' + chr(10))}")
+          text = text.replace("import Foundation\n", "import Foundation\nimport SwiftUI\nimport UniformTypeIdentifiers\n", 1)
+          text = text.rstrip("\n") + "\n" + screen + "\n"
+          live.write_text(text, encoding="utf-8")
+          print("overlay: appended the DRIV3R screen to", live)
+
+          view = Path("app/Madeira/ContentView.swift")
+          text = view.read_text(encoding="utf-8")
+          old = (
+              "                BCDLiveFrontEnd(play: launchLibraryEntry, enableJIT: enableJIT,\n"
+              "                                startDock: startDockFromSettings, waitForCloud: cloudWait)\n"
+          )
+          new = (
+              "                DRIV3RFrontEnd(play: launchLibraryEntry) {\n"
+              "                    BCDLiveFrontEnd(play: launchLibraryEntry, enableJIT: enableJIT,\n"
+              "                                    startDock: startDockFromSettings, waitForCloud: cloudWait)\n"
+              "                }\n"
+          )
+          if text.count(old) != 1:
+              raise SystemExit(f"overlay: ContentView.swift: expected 1 x the BCDLiveFrontEnd call, found {text.count(old)}")
+          view.write_text(text.replace(old, new), encoding="utf-8")
+          print("overlay: ContentView.swift now shows DRIV3RFrontEnd first")
+          PY
+          grep -n "DRIV3RFrontEnd" app/Madeira/ContentView.swift app/Madeira/BCDAddGameLive.swift | head
 
       # ContentView.swift uses glassEffect(.regular, in:), which needs the
       # iOS 26 SDK. The runner defaults to Xcode 16.4 (iOS 18.5), so pick the
