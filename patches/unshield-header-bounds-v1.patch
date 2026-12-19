@@ -1,0 +1,1626 @@
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -49,7 +49,14 @@
+ if(BUILD_STATIC)
+     set(BUILD_SHARED_LIBS OFF)
+     set(OPENSSL_USE_STATIC_LIBS ON)
+-    set(ZLIB_USE_STATIC_LIBS ON)
++    # The iOS SDK exposes zlib as a system stub library (libz.tbd), not a
++    # standalone static archive. libunshield itself is still static; its app
++    # target links the SDK's libz.tbd explicitly.
++    if(CMAKE_SYSTEM_NAME STREQUAL "iOS")
++        set(ZLIB_USE_STATIC_LIBS OFF)
++    else()
++        set(ZLIB_USE_STATIC_LIBS ON)
++    endif()
+ else()
+     set(BUILD_SHARED_LIBS ON)
+ endif()
+--- a/lib/internal.h
++++ b/lib/internal.h
+@@ -14,6 +14,11 @@
+ #include <stdio.h>  /* for FILE */
+ 
+ #include "cabfile.h"
++
++/* Defensive limits for untrusted InstallShield headers and descriptor lists. */
++#define UNSHIELD_MAX_HEADER_SIZE (128U * 1024U * 1024U)
++#define UNSHIELD_MAX_FILE_TABLE_ENTRIES 200000U
++#define UNSHIELD_MAX_DESCRIPTOR_LIST_ENTRIES 100000U
+ 
+ typedef struct _StringBuffer StringBuffer;
+ 
+@@ -84,7 +89,9 @@
+ 
+ const char* unshield_get_utf8_string(Header* header, const void* buffer);
+ const char* unshield_header_get_string(Header* header, uint32_t offset);
+-uint8_t* unshield_header_get_buffer(Header* header, uint32_t offset);
++uint8_t* unshield_header_get_buffer_checked(Header* header, uint32_t offset, size_t length);
++uint8_t* unshield_header_get_absolute_buffer_checked(Header* header, uint64_t offset, size_t length);
++const char* unshield_header_get_utf8_string_at(Header* header, uint64_t offset);
+ char *unshield_get_last_path_separator(char *path);
+ 
+ static inline void* unshield_fopen(Unshield* unshield, const char *filename, const char *modes)
+@@ -153,12 +160,12 @@
+ 
+ static inline uint16_t get_unaligned_le16(const uint8_t *p)
+ {
+-    return p[0] | p[1] << 8;
++    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+ }
+ 
+ static inline uint32_t get_unaligned_le32(const uint8_t *p)
+ {
+-    return p[0] | p[1] << 8 | p[2] << 16 | p[3] << 24;
++    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+ }
+ 
+ static inline uint64_t get_unaligned_le64(const uint8_t *p)
+--- a/lib/helper.c
++++ b/lib/helper.c
+@@ -32,6 +32,7 @@
+ long int unshield_get_path_max(Unshield* unshield)
+ {
+ #ifdef PATH_MAX
++    (void)unshield;
+     return PATH_MAX;
+ #else
+     long int path_max = pathconf(unshield->filename_pattern, _PC_PATH_MAX);
+@@ -42,17 +43,36 @@
+ }
+ 
+ char *unshield_get_base_directory_name(Unshield *unshield) {
+-    long int path_max = unshield_get_path_max(unshield);
+-    char *p = unshield_get_last_path_separator(unshield->filename_pattern);
+-    char *dirname = malloc(path_max);
++    long int path_max;
++    char *p;
++    char *dirname;
++    size_t length;
++
++    if (!unshield || !unshield->filename_pattern)
++        return NULL;
++    path_max = unshield_get_path_max(unshield);
++    if (path_max <= 0)
++        return NULL;
++    p = unshield_get_last_path_separator(unshield->filename_pattern);
++    dirname = malloc((size_t)path_max);
++    if (!dirname)
++        return NULL;
+ 
+     if (p) {
+-        UNSHIELD_ASSERT((unsigned int) (p - unshield->filename_pattern) < path_max);
+-        strncpy(dirname, unshield->filename_pattern, path_max - 1);
+-        dirname[(p - unshield->filename_pattern)] = 0;
+-    } else
++        length = (size_t)(p - unshield->filename_pattern);
++        if (length >= (size_t)path_max) {
++            FREE(dirname);
++            return NULL;
++        }
++        memcpy(dirname, unshield->filename_pattern, length);
++        dirname[length] = 0;
++    } else {
++        if (path_max < 2) {
++            FREE(dirname);
++            return NULL;
++        }
+         strcpy(dirname, ".");
+-
++    }
+     return dirname;
+ }
+ 
+@@ -61,19 +81,21 @@
+     if (unshield && unshield->filename_pattern)
+     {
+         long path_max = unshield_get_path_max(unshield);
+-        char* filename  = malloc(path_max);
+-
++        char* filename;
++        int written;
++        if (path_max <= 0)
++            return NULL;
++        filename = malloc((size_t)path_max);
+         if (filename == NULL) {
+             unshield_error("Unable to allocate memory.\n");
+-            goto exit;
+-        }
+-
+-        if (snprintf(filename, path_max, unshield->filename_pattern, index, suffix) >= path_max) {
++            return NULL;
++        }
++
++        written = snprintf(filename, (size_t)path_max, unshield->filename_pattern, index, suffix);
++        if (written < 0 || written >= path_max) {
+             unshield_error("Pathname exceeds system limits.\n");
+-            goto exit;
+-        }
+-
+-    exit:
++            FREE(filename);
++        }
+         return filename;
+     }
+ 
+@@ -92,6 +114,8 @@
+     struct dirent *dent = NULL;
+     DIR *sourcedir = NULL;
+     long int path_max = unshield_get_path_max(unshield);
++    if (!filename || !dirname || path_max <= 0)
++        goto exit;
+ 
+     q=unshield_get_last_path_separator(filename);
+     if (q)
+@@ -119,10 +143,13 @@
+         goto exit;
+       }
+       else
+-        if(snprintf(filename, path_max, "%s/%s", dirname, dent->d_name)>=path_max)
+         {
+-          unshield_error("Pathname exceeds system limits.\n");
+-          goto exit;
++          int written = snprintf(filename, (size_t)path_max, "%s/%s", dirname, dent->d_name);
++          if (written < 0 || written >= path_max)
++          {
++            unshield_error("Pathname exceeds system limits.\n");
++            goto exit;
++          }
+         }
+     }
+     else
+@@ -189,15 +216,28 @@
+ /**
+   Get pointer at cab descriptor + offset
+   */
+-uint8_t* unshield_header_get_buffer(Header* header, uint32_t offset)
+-{
+-  if (offset)
+-    return 
+-      header->data +
+-      header->common.cab_descriptor_offset +
+-      offset;
+-  else
+-    return NULL;
++uint8_t* unshield_header_get_absolute_buffer_checked(Header* header, uint64_t offset, size_t length)
++{
++  if (!header || !header->data || offset > (uint64_t)header->size ||
++      (uint64_t)length > (uint64_t)header->size - offset)
++  {
++    unshield_error("Header buffer range (offset %llu, length %zu) is out of bounds",
++        (unsigned long long)offset, length);
++    return NULL;
++  }
++  return header->data + (size_t)offset;
++}
++
++uint8_t* unshield_header_get_buffer_checked(Header* header, uint32_t offset, size_t length)
++{
++  uint64_t base, absolute;
++  if (!header || !header->data)
++    return NULL;
++  base = (uint64_t)header->common.cab_descriptor_offset;
++  absolute = base + (uint64_t)offset;
++  if (absolute < base)
++    return NULL;
++  return unshield_header_get_absolute_buffer_checked(header, absolute, length);
+ }
+ 
+ /**
+@@ -217,18 +257,20 @@
+   return p;
+ }
+ 
+-static int unshield_strlen_utf16(const uint16_t* utf16)
++static size_t unshield_strlen_utf16(const uint16_t* utf16)
+ {
+   const uint16_t* current = utf16;
+   while (*current++)
+     ;
+-  return current - utf16;
++  return (size_t)(current - utf16);
+ }
+ 
+ 
+ static StringBuffer* unshield_add_string_buffer(Header* header)
+ {
+   StringBuffer* result = NEW1(StringBuffer);
++  if (!result)
++    return NULL;
+   result->next = header->string_buffer;
+   return header->string_buffer = result;
+ }
+@@ -236,10 +278,16 @@
+ 
+ static const char* unshield_utf16_to_utf8(Header* header, const uint16_t* utf16)
+ {
+-  StringBuffer* string_buffer = unshield_add_string_buffer(header); 
+-  int length = unshield_strlen_utf16(utf16);
+-  int buffer_size = 3 * length + 1;
+-  char* target = string_buffer->string = NEW(char, buffer_size);
++  StringBuffer* string_buffer = unshield_add_string_buffer(header);
++  size_t length = unshield_strlen_utf16(utf16);
++  size_t buffer_size;
++  char* target;
++  if (!string_buffer || length > (SIZE_MAX - 1) / 3)
++    return NULL;
++  buffer_size = 3 * length + 1;
++  target = string_buffer->string = NEW(char, buffer_size);
++  if (!target)
++    return NULL;
+   /* unshield_strlen_utf16() has already advanced past the terminator,
+      so "length" counts the terminating zero as well.  Passing length + 1
+      made utf16_to_utf8() read one code unit past the end of a string that
+@@ -265,9 +313,50 @@
+ /**
+   Get string at cab descriptor offset + string offset
+  */
++const char* unshield_header_get_utf8_string_at(Header* header, uint64_t offset)
++{
++  uint8_t* p = unshield_header_get_absolute_buffer_checked(header, offset, 1);
++  size_t remaining;
++  if (!p)
++    return NULL;
++  remaining = header->size - (size_t)(p - header->data);
++  if (header->major_version >= 17)
++  {
++    size_t i;
++    bool terminated = false;
++    for (i = 0; i + 1 < remaining; i += 2)
++    {
++      if (p[i] == 0 && p[i + 1] == 0)
++      {
++        terminated = true;
++        break;
++      }
++    }
++    if (!terminated)
++    {
++      unshield_error("UTF-16 string at offset %llu is not terminated inside the header",
++          (unsigned long long)offset);
++      return NULL;
++    }
++  }
++  else if (!memchr(p, 0, remaining))
++  {
++    unshield_error("String at offset %llu is not terminated inside the header",
++        (unsigned long long)offset);
++    return NULL;
++  }
++  return unshield_get_utf8_string(header, p);
++}
++
+ const char* unshield_header_get_string(Header* header, uint32_t offset)
+ {
+-  return unshield_get_utf8_string(header, unshield_header_get_buffer(header, offset));
+-}
+-
+-
++  uint64_t absolute;
++  if (!offset)
++    return NULL;
++  absolute = (uint64_t)header->common.cab_descriptor_offset + (uint64_t)offset;
++  if (absolute < (uint64_t)header->common.cab_descriptor_offset)
++    return NULL;
++  return unshield_header_get_utf8_string_at(header, absolute);
++}
++
++
+--- a/lib/libunshield.c
++++ b/lib/libunshield.c
+@@ -6,6 +6,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include <dirent.h>
++#include <limits.h>
+ 
+ #ifdef _WIN32
+   #define unshield_native_fseek _fseeki64
+@@ -131,58 +132,61 @@
+ }
+ 
+ static bool unshield_get_cab_descriptor(Header* header)
+-{  
+-  if (header->common.cab_descriptor_size)
+-  {
+-    uint8_t* p = header->data + header->common.cab_descriptor_offset;
+-    int i;
+-
+-    p += 0xc;
+-    header->cab.file_table_offset   = READ_UINT32(p); p += 4;
++{
++  /* On disk: 0x30-byte prefix, 0xe-byte gap, then both 71-entry offset arrays. */
++  const size_t descriptor_size = 0x30 + 0xe +
++      sizeof(header->cab.file_group_offsets) +
++      sizeof(header->cab.component_offsets);
++  uint8_t* p;
++  int i;
++
++  if (!header->common.cab_descriptor_size)
++  {
++    unshield_error("No CAB descriptor available!");
++    return false;
++  }
++
++  p = unshield_header_get_buffer_checked(header, 0, descriptor_size);
++  if (!p)
++  {
++    unshield_error("CAB descriptor is outside the header buffer");
++    return false;
++  }
++
++  p += 0xc;
++  header->cab.file_table_offset   = READ_UINT32(p); p += 4;
++  p += 4;
++  header->cab.file_table_size     = READ_UINT32(p); p += 4;
++  header->cab.file_table_size2    = READ_UINT32(p); p += 4;
++  header->cab.directory_count     = READ_UINT32(p); p += 4;
++  p += 8;
++  header->cab.file_count          = READ_UINT32(p); p += 4;
++  header->cab.file_table_offset2  = READ_UINT32(p); p += 4;
++
++  if (header->cab.file_table_size != header->cab.file_table_size2)
++    unshield_warning("File table sizes do not match");
++
++  unshield_trace("Cabinet descriptor: %08x %08x %08x %08x",
++      header->cab.file_table_offset,
++      header->cab.file_table_size,
++      header->cab.file_table_size2,
++      header->cab.file_table_offset2);
++  unshield_trace("Directory count: %i", header->cab.directory_count);
++  unshield_trace("File count: %i", header->cab.file_count);
++
++  p += 0xe;
++  for (i = 0; i < MAX_FILE_GROUP_COUNT; i++)
++  {
++    header->cab.file_group_offsets[i] = READ_UINT32(p);
+     p += 4;
+-    header->cab.file_table_size     = READ_UINT32(p); p += 4;
+-    header->cab.file_table_size2    = READ_UINT32(p); p += 4;
+-    header->cab.directory_count     = READ_UINT32(p); p += 4;
+-    p += 8;
+-    header->cab.file_count          = READ_UINT32(p); p += 4;
+-    header->cab.file_table_offset2  = READ_UINT32(p); p += 4;
+-
+-    UNSHIELD_ASSERT((p - (header->data + header->common.cab_descriptor_offset)) == 0x30);
+-
+-    if (header->cab.file_table_size != header->cab.file_table_size2)
+-      unshield_warning("File table sizes do not match");
+-
+-    unshield_trace("Cabinet descriptor: %08x %08x %08x %08x",
+-        header->cab.file_table_offset,
+-        header->cab.file_table_size,
+-        header->cab.file_table_size2,
+-        header->cab.file_table_offset2
+-        );
+-
+-    unshield_trace("Directory count: %i", header->cab.directory_count);
+-    unshield_trace("File count: %i", header->cab.file_count);
+-
+-    p += 0xe;
+-
+-    for (i = 0; i < MAX_FILE_GROUP_COUNT; i++)
+-    {
+-      header->cab.file_group_offsets[i] = READ_UINT32(p); p += 4;
+-    }
+-
+-    for (i = 0; i < MAX_COMPONENT_COUNT; i++)
+-    {
+-      header->cab.component_offsets[i] = READ_UINT32(p); p += 4;
+-    }
+-
+-    return true;
+-  }
+-  else
+-  {
+-    unshield_error("No CAB descriptor available!");
+-    return false;
+-  }
+-}
+-
++  }
++  for (i = 0; i < MAX_COMPONENT_COUNT; i++)
++  {
++    header->cab.component_offsets[i] = READ_UINT32(p);
++    p += 4;
++  }
++  return true;
++}
+ static bool unshield_get_file_table(Header* header)
+ {
+   uint64_t start = (uint64_t)header->common.cab_descriptor_offset +
+@@ -193,9 +197,10 @@
+   uint8_t* p;
+   uint64_t i;
+ 
+-  if (count == 0)
+-  {
+-    unshield_error("File table is empty");
++  if (count == 0 || count > UNSHIELD_MAX_FILE_TABLE_ENTRIES ||
++      header->cab.file_table_offset == 0)
++  {
++    unshield_error("File table is empty, oversized, or has an invalid offset");
+     return false;
+   }
+ 
+@@ -225,86 +230,128 @@
+   return true;
+ }  
+ 
+-static bool unshield_header_get_components(Header* header)/*{{{*/
+-{
++static bool unshield_header_get_components(Header* header)
++{
++  int i;
+   int count = 0;
++  int available = 16;
++  size_t traversed = 0;
++  const size_t max_nodes = header->size / 12 + 1 < UNSHIELD_MAX_DESCRIPTOR_LIST_ENTRIES ? header->size / 12 + 1 : UNSHIELD_MAX_DESCRIPTOR_LIST_ENTRIES;
++
++  header->components = calloc((size_t)available, sizeof(UnshieldComponent*));
++  if (!header->components)
++    return false;
++
++  for (i = 0; i < MAX_COMPONENT_COUNT; i++)
++  {
++    OffsetList list;
++    if (!header->cab.component_offsets[i])
++      continue;
++    list.next_offset = header->cab.component_offsets[i];
++
++    while (list.next_offset)
++    {
++      uint8_t* p = unshield_header_get_buffer_checked(header, list.next_offset, 12);
++      UnshieldComponent* component;
++      if (!p || ++traversed > max_nodes)
++      {
++        unshield_error("Invalid or cyclic component list");
++        return false;
++      }
++
++      list.name_offset       = READ_UINT32(p); p += 4;
++      list.descriptor_offset = READ_UINT32(p); p += 4;
++      list.next_offset       = READ_UINT32(p);
++
++      component = unshield_component_new(header, list.descriptor_offset);
++      if (!component)
++        return false;
++
++      if (count == INT_MAX || (count == available && available > INT_MAX / 2))
++      {
++        unshield_component_destroy(component);
++        return false;
++      }
++      if (count == available)
++      {
++        int next_available = available * 2;
++        UnshieldComponent** grown = realloc(header->components,
++            (size_t)next_available * sizeof(UnshieldComponent*));
++        if (!grown)
++        {
++          unshield_component_destroy(component);
++          return false;
++        }
++        header->components = grown;
++        available = next_available;
++      }
++      header->components[count++] = component;
++      header->component_count = count;
++    }
++  }
++  return true;
++}
++static bool unshield_header_get_file_groups(Header* header)
++{
+   int i;
+-	int available = 16;
+-
+-	header->components = malloc(available * sizeof(UnshieldComponent*));
+-
+-  for (i = 0; i < MAX_COMPONENT_COUNT; i++)
+-  {
+-    if (header->cab.component_offsets[i])
++  int count = 0;
++  int available = 16;
++  size_t traversed = 0;
++  const size_t max_nodes = header->size / 12 + 1 < UNSHIELD_MAX_DESCRIPTOR_LIST_ENTRIES ? header->size / 12 + 1 : UNSHIELD_MAX_DESCRIPTOR_LIST_ENTRIES;
++
++  header->file_groups = calloc((size_t)available, sizeof(UnshieldFileGroup*));
++  if (!header->file_groups)
++    return false;
++
++  for (i = 0; i < MAX_FILE_GROUP_COUNT; i++)
++  {
++    OffsetList list;
++    if (!header->cab.file_group_offsets[i])
++      continue;
++    list.next_offset = header->cab.file_group_offsets[i];
++
++    while (list.next_offset)
+     {
+-      OffsetList list;
+-
+-      list.next_offset = header->cab.component_offsets[i];
+-
+-      while (list.next_offset)
+-      {
+-        uint8_t* p = unshield_header_get_buffer(header, list.next_offset);
+-
+-        list.name_offset       = READ_UINT32(p); p += 4;
+-        list.descriptor_offset = READ_UINT32(p); p += 4;
+-        list.next_offset       = READ_UINT32(p); p += 4;
+-
+-				if (count == available)
+-				{
+-					available <<= 1;
+-					header->components = realloc(header->components, available * sizeof(UnshieldComponent*));
+-				}
+-
+-        header->components[count++] = unshield_component_new(header, list.descriptor_offset);
+-      }
++      uint8_t* p = unshield_header_get_buffer_checked(header, list.next_offset, 12);
++      UnshieldFileGroup* group;
++      if (!p || ++traversed > max_nodes)
++      {
++        unshield_error("Invalid or cyclic file group list");
++        return false;
++      }
++
++      list.name_offset       = READ_UINT32(p); p += 4;
++      list.descriptor_offset = READ_UINT32(p); p += 4;
++      list.next_offset       = READ_UINT32(p);
++
++      group = unshield_file_group_new(header, list.descriptor_offset);
++      if (!group)
++        return false;
++
++      if (count == INT_MAX || (count == available && available > INT_MAX / 2))
++      {
++        unshield_file_group_destroy(group);
++        return false;
++      }
++      if (count == available)
++      {
++        int next_available = available * 2;
++        UnshieldFileGroup** grown = realloc(header->file_groups,
++            (size_t)next_available * sizeof(UnshieldFileGroup*));
++        if (!grown)
++        {
++          unshield_file_group_destroy(group);
++          return false;
++        }
++        header->file_groups = grown;
++        available = next_available;
++      }
++      header->file_groups[count++] = group;
++      header->file_group_count = count;
+     }
+   }
+-
+-  header->component_count = count;
+-
+   return true;
+-}  /*}}}*/
+-
+-static bool unshield_header_get_file_groups(Header* header)/*{{{*/
+-{
+-  int count = 0;
+-  int i;
+-	int available = 16;
+-
+-	header->file_groups = malloc(available * sizeof(UnshieldFileGroup*));
+-
+-  for (i = 0; i < MAX_FILE_GROUP_COUNT; i++)
+-  {
+-    if (header->cab.file_group_offsets[i])
+-    {
+-      OffsetList list;
+-
+-      list.next_offset = header->cab.file_group_offsets[i];
+-
+-      while (list.next_offset)
+-      {
+-        uint8_t* p = unshield_header_get_buffer(header, list.next_offset);
+-
+-        list.name_offset       = READ_UINT32(p); p += 4;
+-				list.descriptor_offset = READ_UINT32(p); p += 4;
+-				list.next_offset       = READ_UINT32(p); p += 4;
+-
+-				if (count == available)
+-				{
+-					available <<= 1;
+-					header->file_groups = realloc(header->file_groups, available * sizeof(UnshieldFileGroup*));
+-				}
+-
+-				header->file_groups[count++] = unshield_file_group_new(header, list.descriptor_offset);
+-			}
+-    }
+-  }
+-
+-  header->file_group_count = count;
+-
+-  return true;
+-}  /*}}}*/
+-
++}
+ /**
+   Read all header files
+  */
+@@ -340,9 +387,24 @@
+     {
+       size_t bytes_read;
+       Header* header = NEW1(Header);
++      long long header_size;
++      if (!header)
++      {
++        FCLOSE(unshield, file);
++        goto error;
++      }
+       header->index = i;
+ 
+-      header->size = FSIZE(unshield, file);
++      header_size = FSIZE(unshield, file);
++      if (header_size < COMMON_HEADER_SIZE ||
++          (uint64_t)header_size > (uint64_t)SIZE_MAX ||
++          (uint64_t)header_size > UNSHIELD_MAX_HEADER_SIZE)
++      {
++        unshield_error("Header file %i has an invalid size", i);
++        FCLOSE(unshield, file);
++        goto error;
++      }
++      header->size = (size_t)header_size;
+       if (header->size < COMMON_HEADER_SIZE)
+       {
+         unshield_error("Header file %i too small", i);
+@@ -432,7 +494,23 @@
+ 
+ error:
+       if (header)
++      {
++        int j;
++        if (header->components)
++        {
++          for (j = 0; j < header->component_count; j++)
++            unshield_component_destroy(header->components[j]);
++          FREE(header->components);
++        }
++        if (header->file_groups)
++        {
++          for (j = 0; j < header->file_group_count; j++)
++            unshield_file_group_destroy(header->file_groups[j]);
++          FREE(header->file_groups);
++        }
++        FREE(header->file_table);
+         FREE(header->data);
++      }
+       FREE(header);
+       iterate = false;
+     }
+--- a/lib/component.c
++++ b/lib/component.c
+@@ -21,50 +21,63 @@
+ 
+ UnshieldComponent* unshield_component_new(Header* header, uint32_t offset)
+ {
+-  UnshieldComponent* self = NEW1(UnshieldComponent);
+-  uint8_t* p = unshield_header_get_buffer(header, offset);
++  const size_t descriptor_size =
++      (header->major_version == 0 || header->major_version == 5) ? 0x76 : 0x75;
++  UnshieldComponent* self;
++  uint8_t* p = unshield_header_get_buffer_checked(header, offset, descriptor_size);
+   uint32_t file_group_table_offset;
++  size_t table_bytes;
+   unsigned i;
+ 
+-  self->name = unshield_header_get_string(header, READ_UINT32(p)); p += 4;
++  if (!offset || !p)
++    return NULL;
++  self = NEW1(UnshieldComponent);
++  if (!self)
++    return NULL;
+ 
+-  switch (header->major_version)
+-  {
+-    case 0:
+-    case 5:
+-      p += 0x6c;
+-      break;
++  self->name = unshield_header_get_string(header, READ_UINT32(p));
++  if (!self->name)
++    goto error;
++  p += 4;
+ 
+-    case 6:
+-    case 7:
+-    case 8:
+-    case 9:
+-    case 10:
+-    case 11:
+-    case 12:
+-    case 13:
+-    default:
+-      p += 0x6b;
+-      break;
+-  }
++  if (header->major_version == 0 || header->major_version == 5)
++    p += 0x6c;
++  else
++    p += 0x6b;
+ 
+   self->file_group_count = READ_UINT16(p); p += 2;
+   if (self->file_group_count > MAX_FILE_GROUP_COUNT)
+-    abort();
+-
+-  self->file_group_names = NEW(const char*, self->file_group_count);
+-
+-  file_group_table_offset = READ_UINT32(p); p += 4;
+-
+-  p = unshield_header_get_buffer(header, file_group_table_offset);
+-
+-  for (i = 0; i < self->file_group_count; i++)
+   {
+-    self->file_group_names[i] = unshield_header_get_string(header, READ_UINT32(p)); 
+-    p += 4;
++    unshield_error("Component has too many file groups: %u", self->file_group_count);
++    goto error;
+   }
+ 
++  file_group_table_offset = READ_UINT32(p);
++  table_bytes = (size_t)self->file_group_count * sizeof(uint32_t);
++  if (self->file_group_count)
++  {
++    uint8_t* table;
++    if (!file_group_table_offset)
++      goto error;
++    table = unshield_header_get_buffer_checked(header, file_group_table_offset, table_bytes);
++    if (!table)
++      goto error;
++    self->file_group_names = NEW(const char*, self->file_group_count);
++    if (!self->file_group_names)
++      goto error;
++    for (i = 0; i < self->file_group_count; i++)
++    {
++      self->file_group_names[i] = unshield_header_get_string(header, READ_UINT32(table));
++      if (!self->file_group_names[i])
++        goto error;
++      table += 4;
++    }
++  }
+   return self;
++
++error:
++  unshield_component_destroy(self);
++  return NULL;
+ }
+ 
+ void unshield_component_destroy(UnshieldComponent* self)
+--- a/lib/file_group.c
++++ b/lib/file_group.c
+@@ -5,16 +5,22 @@
+ 
+ #define VERBOSE 1
+ 
+-UnshieldFileGroup* unshield_file_group_new(Header* header, uint32_t offset)/*{{{*/
++UnshieldFileGroup* unshield_file_group_new(Header* header, uint32_t offset)
+ {
+-  UnshieldFileGroup* self = NEW1(UnshieldFileGroup);
+-  uint8_t* p = unshield_header_get_buffer(header, offset);
++  const size_t descriptor_size = header->major_version <= 5 ? 0x54 : 0x1e;
++  UnshieldFileGroup* self;
++  uint8_t* p = unshield_header_get_buffer_checked(header, offset, descriptor_size);
+ 
+-#if VERBOSE
++  if (!offset || !p)
++    return NULL;
++  self = NEW1(UnshieldFileGroup);
++  if (!self)
++    return NULL;
++
+   unshield_trace("File group descriptor offset: %08x", offset);
+-#endif
+-
+   self->name = unshield_header_get_string(header, READ_UINT32(p)); p += 4;
++  if (!self->name)
++    goto error;
+ 
+   if (header->major_version <= 5)
+     p += 0x48;
+@@ -22,15 +28,16 @@
+     p += 0x12;
+ 
+   self->first_file = READ_INT32(p); p += 4;
+-  self->last_file  = READ_INT32(p); p += 4;
++  self->last_file  = READ_INT32(p);
+ 
+-#if VERBOSE
+-  unshield_trace("File group %08x first file = %i, last file = %i", 
++  unshield_trace("File group %08x first file = %i, last file = %i",
+       offset, self->first_file, self->last_file);
+-#endif
++  return self;
+ 
+-  return self;
+-}/*}}}*/
++error:
++  unshield_file_group_destroy(self);
++  return NULL;
++}
+ 
+ void unshield_file_group_destroy(UnshieldFileGroup* self)/*{{{*/
+ {
+--- a/lib/directory.c
++++ b/lib/directory.c
+@@ -22,11 +22,11 @@
+     Header* header = unshield->header_list;
+ 
+     if (index < (int)header->cab.directory_count)
+-      return unshield_get_utf8_string(header, 
+-          header->data +
+-          header->common.cab_descriptor_offset +
+-          header->cab.file_table_offset +
+-          header->file_table[index]);
++    {
++      uint64_t offset = (uint64_t)header->common.cab_descriptor_offset +
++          (uint64_t)header->cab.file_table_offset + (uint64_t)header->file_table[index];
++      return unshield_header_get_utf8_string_at(header, offset);
++    }
+   }
+ 
+   unshield_warning("Failed to get directory name %i", index);
+--- a/lib/file.c
++++ b/lib/file.c
+@@ -9,6 +9,8 @@
+ #include "log.h"
+ #include <stdlib.h>
+ #include <string.h>
++#include <limits.h>
++#include <ctype.h>
+ 
+ #if !defined(_MSC_VER)
+ #include <sys/param.h>    /* for MIN(a,b) */
+@@ -34,119 +36,90 @@
+ 
+ static FileDescriptor* unshield_read_file_descriptor(Unshield* unshield, int index)
+ {
++  Header* header = unshield->header_list;
++  uint8_t* p = NULL;
++  uint64_t absolute;
++  size_t descriptor_size;
++  FileDescriptor* fd = NEW1(FileDescriptor);
++  if (!fd)
++    return NULL;
++
++  if (header->major_version <= 5)
++  {
++    uint64_t table_index = (uint64_t)header->cab.directory_count + (uint64_t)index;
++    if (!header->file_table || table_index >= (uint64_t)header->cab.directory_count + header->cab.file_count)
++      goto error;
++    absolute = (uint64_t)header->common.cab_descriptor_offset +
++        (uint64_t)header->cab.file_table_offset +
++        (uint64_t)header->file_table[table_index];
++    descriptor_size = header->major_version == 5 ? 0x3a : 0x2a;
++  }
++  else
++  {
++    absolute = (uint64_t)header->common.cab_descriptor_offset +
++        (uint64_t)header->cab.file_table_offset +
++        (uint64_t)header->cab.file_table_offset2 +
++        (uint64_t)index * 0x57;
++    descriptor_size = 0x57;
++  }
++
++  p = unshield_header_get_absolute_buffer_checked(header, absolute, descriptor_size);
++  if (!p)
++    goto error;
++
++  if (header->major_version <= 5)
++  {
++    fd->volume            = header->index;
++    fd->name_offset       = READ_UINT32(p); p += 4;
++    fd->directory_index   = READ_UINT16(p); p += 2;
++    p += 2;
++    fd->flags             = READ_UINT16(p); p += 2;
++    fd->expanded_size     = READ_UINT32(p); p += 4;
++    fd->compressed_size   = READ_UINT32(p); p += 4;
++    p += 0x14;
++    fd->data_offset       = READ_UINT32(p); p += 4;
++    if (header->major_version == 5)
++      memcpy(fd->md5, p, 0x10);
++  }
++  else
++  {
++    fd->flags             = READ_UINT16(p); p += 2;
++    fd->expanded_size     = READ_UINT64(p); p += 8;
++    fd->compressed_size   = READ_UINT64(p); p += 8;
++    fd->data_offset       = READ_UINT64(p); p += 8;
++    memcpy(fd->md5, p, 0x10); p += 0x10;
++    p += 0x10;
++    fd->name_offset       = READ_UINT32(p); p += 4;
++    fd->directory_index   = READ_UINT16(p); p += 2;
++    p += 0xc;
++    fd->link_previous     = READ_UINT32(p); p += 4;
++    fd->link_next         = READ_UINT32(p); p += 4;
++    fd->link_flags        = *p++;
++    fd->volume            = READ_UINT16(p);
++  }
++
++  if (fd->directory_index >= header->cab.directory_count)
++  {
++    unshield_error("File descriptor %i has an invalid directory index", index);
++    goto error;
++  }
++
++  if (!(fd->flags & UNSHIELD_FILE_COMPRESSED) &&
++      fd->compressed_size != fd->expanded_size)
++  {
++    unshield_warning("File is not compressed but compressed size is %08x and expanded size is %08x",
++        fd->compressed_size, fd->expanded_size);
++  }
++  return fd;
++
++error:
++  FREE(fd);
++  return NULL;
++}
++static FileDescriptor* unshield_get_file_descriptor(Unshield* unshield, int index)
++{
+   /* XXX: multi-volume support... */
+   Header* header = unshield->header_list;
+-  uint8_t* p = NULL;
+-  uint8_t* saved_p = NULL;
+-  FileDescriptor* fd = NEW1(FileDescriptor);
+-
+-  switch (header->major_version)
+-  {
+-    case 0:
+-    case 5:
+-      saved_p = p = header->data +
+-          header->common.cab_descriptor_offset +
+-          header->cab.file_table_offset +
+-          header->file_table[header->cab.directory_count + index];
+-
+-#if VERBOSE
+-      unshield_trace("File descriptor offset %i: %08x", index, p - header->data);
+-#endif
+- 
+-      fd->volume            = header->index;
+-
+-      fd->name_offset       = READ_UINT32(p); p += 4;
+-      fd->directory_index   = READ_UINT16(p); p += 2;
+-      UNSHIELD_ASSERT(fd->directory_index < unshield_directory_count(unshield));
+-
+-      p += 2;
+-      fd->flags             = READ_UINT16(p); p += 2;
+-
+-      fd->expanded_size     = READ_UINT32(p); p += 4;
+-      fd->compressed_size   = READ_UINT32(p); p += 4;
+-      p += 0x14;
+-      fd->data_offset       = READ_UINT32(p); p += 4;
+-      
+-#if VERBOSE >= 2
+-      unshield_trace("Name offset:      %08x", fd->name_offset);
+-      unshield_trace("Directory index:  %08x", fd->directory_index);
+-      unshield_trace("Flags:            %04x", fd->flags);
+-      unshield_trace("Expanded size:    %08x", fd->expanded_size);
+-      unshield_trace("Compressed size:  %08x", fd->compressed_size);
+-      unshield_trace("Data offset:      %08x", fd->data_offset);
+-#endif
+-
+-      if (header->major_version == 5)
+-      {
+-        memcpy(fd->md5, p, 0x10); p += 0x10;
+-        UNSHIELD_ASSERT((p - saved_p) == 0x3a);
+-      }
+-
+-      break;
+-
+-    case 6:
+-    case 7:
+-    case 8:
+-    case 9:
+-    case 10:
+-    case 11:
+-    case 12:
+-    case 13:
+-    default:
+-      saved_p = p = header->data +
+-          header->common.cab_descriptor_offset +
+-          header->cab.file_table_offset +
+-          header->cab.file_table_offset2 +
+-          index * 0x57;
+-      
+-#if VERBOSE
+-      unshield_trace("File descriptor offset: %08x", p - header->data);
+-#endif
+-      fd->flags             = READ_UINT16(p); p += 2;
+-      fd->expanded_size     = READ_UINT64(p); p += 8;
+-      fd->compressed_size   = READ_UINT64(p); p += 8;
+-      fd->data_offset       = READ_UINT64(p); p += 8;
+-      memcpy(fd->md5, p, 0x10); p += 0x10;
+-      p += 0x10;
+-      fd->name_offset       = READ_UINT32(p); p += 4;
+-      fd->directory_index   = READ_UINT16(p); p += 2;
+-      UNSHIELD_ASSERT(fd->directory_index < unshield_directory_count(unshield));
+-
+-      UNSHIELD_ASSERT((p - saved_p) == 0x40);
+-      
+-      p += 0xc;
+-      fd->link_previous     = READ_UINT32(p); p += 4;
+-      fd->link_next         = READ_UINT32(p); p += 4;
+-      fd->link_flags        = *p; p ++;
+-
+-#if VERBOSE
+-      if (fd->link_flags != LINK_NONE)
+-      {
+-        unshield_trace("Link: previous=%i, next=%i, flags=%i",
+-            fd->link_previous, fd->link_next, fd->link_flags);
+-      }
+-#endif
+-      
+-      fd->volume            = READ_UINT16(p); p += 2;
+-
+-      UNSHIELD_ASSERT((p - saved_p) == 0x57);
+-      break;
+-  }
+-
+-  if (!(fd->flags & UNSHIELD_FILE_COMPRESSED) &&
+-      fd->compressed_size != fd->expanded_size)
+-  {
+-    unshield_warning("File is not compressed but compressed size is %08x and expanded size is %08x",
+-        fd->compressed_size, fd->expanded_size);
+-  }
+-
+-  return fd;
+-}
+-
+-static FileDescriptor* unshield_get_file_descriptor(Unshield* unshield, int index)
+-{
+-  /* XXX: multi-volume support... */
+-  Header* header = unshield->header_list;
+ 
+   if (index < 0 || index >= (int)header->cab.file_count)
+   {
+@@ -155,7 +128,11 @@
+   }
+ 
+   if (!header->file_descriptors)
++  {
+     header->file_descriptors = calloc(header->cab.file_count, sizeof(FileDescriptor*));
++    if (!header->file_descriptors)
++      return NULL;
++  }
+ 
+   if (!header->file_descriptors[index])
+     header->file_descriptors[index] = unshield_read_file_descriptor(unshield, index);
+@@ -185,11 +162,11 @@
+     /* XXX: multi-volume support... */
+     Header* header = unshield->header_list;
+ 
+-    return unshield_get_utf8_string(header, 
+-        header->data +
+-        header->common.cab_descriptor_offset +
+-        header->cab.file_table_offset +
+-        fd->name_offset);
++    {
++      uint64_t offset = (uint64_t)header->common.cab_descriptor_offset +
++          (uint64_t)header->cab.file_table_offset + (uint64_t)fd->name_offset;
++      return unshield_header_get_utf8_string_at(header, offset);
++    }
+   }
+     
+   unshield_warning("Failed to get file descriptor %i", index);
+@@ -311,6 +288,7 @@
+   uint64_t data_offset = 0;
+   uint64_t volume_bytes_left_compressed;
+   uint64_t volume_bytes_left_expanded;
++  long long cabinet_size;
+   CommonHeader common_header;
+ 
+ #if VERBOSE >= 2
+@@ -325,6 +303,13 @@
+     unshield_error("Failed to open input cabinet file %i", volume);
+     goto exit;
+   }
++  cabinet_size = unshield_fsize(reader->unshield, reader->volume_file);
++  if (cabinet_size < COMMON_HEADER_SIZE)
++  {
++    unshield_error("Cabinet volume %i is too small", volume);
++    goto exit;
++  }
++  reader->volume_bytes_left = 0;
+ 
+   {
+     uint8_t tmp[COMMON_HEADER_SIZE];
+@@ -482,12 +467,47 @@
+     volume_bytes_left_compressed = reader->file_descriptor->compressed_size;
+   }
+ 
++  /* IS5 cabinets can have a starting volume that precedes the volume
++     containing this file. Let unshield_reader_create advance to the next
++     volume before validating this file's data range. */
++  if (reader->unshield->header_list->major_version <= 5 &&
++      reader->index > reader->volume_header.last_file_index)
++  {
++    reader->volume = volume;
++    success = true;
++    goto exit;
++  }
++
+   if (reader->file_descriptor->flags & UNSHIELD_FILE_COMPRESSED)
+-    reader->volume_bytes_left = volume_bytes_left_compressed;
++  {
++    if (volume_bytes_left_compressed > UINT_MAX)
++    {
++      unshield_error("Compressed segment in volume %i is too large", volume);
++      goto exit;
++    }
++    reader->volume_bytes_left = (unsigned)volume_bytes_left_compressed;
++  }
+   else
+-    reader->volume_bytes_left = volume_bytes_left_expanded;
+-
+-  unshield_fseek(reader->unshield, reader->volume_file, data_offset, SEEK_SET);
++  {
++    if (volume_bytes_left_expanded > UINT_MAX)
++    {
++      unshield_error("Expanded segment in volume %i is too large", volume);
++      goto exit;
++    }
++    reader->volume_bytes_left = (unsigned)volume_bytes_left_expanded;
++  }
++
++  /* data_offset == EOF is an InstallShield external-file marker. The caller
++     detects it and opens the corresponding loose file instead of reading this CAB. */
++  if (data_offset > (uint64_t)cabinet_size ||
++      (data_offset < (uint64_t)cabinet_size &&
++       (uint64_t)reader->volume_bytes_left > (uint64_t)cabinet_size - data_offset) ||
++      data_offset > (uint64_t)LONG_MAX ||
++      unshield_fseek(reader->unshield, reader->volume_file, (long int)data_offset, SEEK_SET) != 0)
++  {
++    unshield_error("File data range is outside cabinet volume %i", volume);
++    goto exit;
++  }
+ 
+   reader->volume = volume;
+   success = true;
+@@ -591,11 +611,81 @@
+     size_t bytes;
+ 
+     while (0 < (bytes = unshield_fread(unshield, buffer, 1, sizeof(buffer), infile)))
+-        unshield_fwrite(unshield, buffer, 1, bytes, outfile);
+-
+-    return 0;
++        if (unshield_fwrite(unshield, buffer, 1, bytes, outfile) != bytes)
++            return -1;
++
++    return ferror(infile) ? -1 : 0;
+ }
+ 
++
++static bool unshield_external_path_part_safe(const char* path, bool allow_empty)
++{
++  const char* part;
++  const char* p;
++  if (!path || (!allow_empty && !*path))
++    return false;
++  part = path;
++  for (p = path; ; p++)
++  {
++    if (*p == '/' || *p == '\\' || *p == '\0')
++    {
++      size_t length = (size_t)(p - part);
++      if (length == 1 && part[0] == '.')
++        return false;
++      if (length == 2 && part[0] == '.' && part[1] == '.')
++        return false;
++      if (memchr(part, ':', length) || memchr(part, '\0', length))
++        return false;
++      if (*p == '\0')
++        break;
++      part = p + 1;
++    }
++    else if ((unsigned char)*p < 0x20)
++      return false;
++  }
++  return true;
++}
++
++static char* unshield_external_normalize_directory(const char* directory)
++{
++  const char* start = directory ? directory : "";
++  char* result;
++  size_t i, length;
++
++  /* InstallShield stores Windows drive-qualified paths in its directory table. */
++  if (start[0] && start[1] && isalpha((unsigned char)start[0]) && start[1] == ':')
++    start += 2;
++  while (*start == '/' || *start == '\\')
++    start++;
++  if (!unshield_external_path_part_safe(start, true))
++    return NULL;
++  length = strlen(start);
++  result = malloc(length + 1);
++  if (!result)
++    return NULL;
++  for (i = 0; i < length; i++)
++    result[i] = start[i] == '\\' ? '/' : start[i];
++  result[length] = '\0';
++  return result;
++}
++
++static char* unshield_external_normalize_filename(const char* filename)
++{
++  char* result;
++  size_t i, length;
++  if (!unshield_external_path_part_safe(filename, false) ||
++      filename[0] == '/' || filename[0] == '\\' ||
++      (isalpha((unsigned char)filename[0]) && filename[1] == ':'))
++    return NULL;
++  length = strlen(filename);
++  result = malloc(length + 1);
++  if (!result)
++    return NULL;
++  for (i = 0; i < length; i++)
++    result[i] = filename[i] == '\\' ? '/' : filename[i];
++  result[length] = '\0';
++  return result;
++}
+ 
+ static UnshieldReader* unshield_reader_create_external(/*{{{*/
+         Unshield* unshield,
+@@ -606,18 +696,25 @@
+     const char* file_name = unshield_file_name(unshield, index);
+     const char* directory_name = unshield_directory_name(unshield, file_descriptor->directory_index);
+     char* base_directory_name = unshield_get_base_directory_name(unshield);
++    char* safe_directory = directory_name ? unshield_external_normalize_directory(directory_name) : NULL;
++    char* safe_filename = unshield_external_normalize_filename(file_name);
+     long int path_max = unshield_get_path_max(unshield);
+-    char* directory_and_filename = malloc(path_max);
++    char* directory_and_filename = path_max > 0 ? malloc((size_t)path_max) : NULL;
+ 
+     UnshieldReader* reader = NEW1(UnshieldReader);
+-    if (!reader)
++    if (!reader || !base_directory_name || !safe_directory || !safe_filename ||
++        !directory_and_filename)
+         goto exit;
+ 
+     reader->unshield          = unshield;
+     reader->index             = index;
+     reader->file_descriptor   = file_descriptor;
+ 
+-    snprintf(directory_and_filename, path_max, "%s/%s/%s", base_directory_name, directory_name, file_name);
++    int written = safe_directory[0]
++        ? snprintf(directory_and_filename, (size_t)path_max, "%s/%s/%s", base_directory_name, safe_directory, safe_filename)
++        : snprintf(directory_and_filename, (size_t)path_max, "%s/%s", base_directory_name, safe_filename);
++    if (written < 0 || written >= path_max)
++        goto exit;
+ 
+     reader->volume_file = fopen(directory_and_filename, "rb");
+     if (!reader->volume_file)
+@@ -629,6 +726,8 @@
+     if (file_descriptor->flags & UNSHIELD_FILE_COMPRESSED) {
+         long file_size = FSIZE(unshield, reader->volume_file);
+         FILE *temporary_file = NULL;
++        if (file_size < 0 || (uint64_t)file_size > UINT_MAX)
++            goto exit;
+ 
+         /*
+          * Normally the compressed data is nicely terminated with end of chunk marker 00 00 ff ff but not always
+@@ -640,8 +739,14 @@
+         if (diff > 0) {
+             diff = MIN(sizeof(END_OF_CHUNK), diff);
+             temporary_file = tmpfile();
+-            copy_file(reader->unshield, reader->volume_file, temporary_file);
+-            fwrite(END_OF_CHUNK + sizeof(END_OF_CHUNK) - diff, 1, diff, temporary_file);
++            if (!temporary_file)
++                goto exit;
++            if (copy_file(reader->unshield, reader->volume_file, temporary_file) != 0 ||
++                fwrite(END_OF_CHUNK + sizeof(END_OF_CHUNK) - diff, 1, diff, temporary_file) != (size_t)diff)
++            {
++                fclose(temporary_file);
++                goto exit;
++            }
+             fseek(temporary_file, 0, SEEK_SET);
+ 
+             fclose(reader->volume_file);
+@@ -661,6 +766,8 @@
+ 
+ exit:
+     FREE(base_directory_name);
++    FREE(safe_directory);
++    FREE(safe_filename);
+     FREE(directory_and_filename);
+ 
+     if (success)
+@@ -750,7 +857,7 @@
+   EVP_DigestInit_ex(md5, EVP_md5(), NULL);
+ #endif
+ 
+-  if (!unshield)
++  if (!unshield || !input_buffer || !output_buffer)
+     goto exit;
+ 
+   if (!(file_descriptor = unshield_get_file_descriptor(unshield, index)))
+@@ -762,6 +869,13 @@
+   if ((file_descriptor->flags & UNSHIELD_FILE_INVALID) || 0 == file_descriptor->data_offset)
+   {
+     /* invalid file */
++    goto exit;
++  }
++
++  /* This implementation uses an unsigned 32-bit remaining-byte counter. */
++  if (file_descriptor->expanded_size > UINT_MAX || file_descriptor->compressed_size > UINT_MAX)
++  {
++    unshield_error("File %i exceeds the supported extraction size", index);
+     goto exit;
+   }
+ 
+@@ -937,7 +1051,9 @@
+   FileDescriptor* fd = unshield_get_file_descriptor(unshield, index);
+   if (fd)
+   {
+-    UNSHIELD_ASSERT(fd->directory_index < unshield_directory_count(unshield));
++    int directory_count = unshield_directory_count(unshield);
++    if (directory_count <= 0 || fd->directory_index >= (uint32_t)directory_count)
++      return -1;
+     return fd->directory_index;
+   }
+   else
+@@ -984,7 +1100,7 @@
+   UnshieldReader* reader = NULL;
+   FileDescriptor* file_descriptor;
+ 
+-  if (!unshield)
++  if (!unshield || !input_buffer || !output_buffer)
+     goto exit;
+ 
+   if (!(file_descriptor = unshield_get_file_descriptor(unshield, index)))
+@@ -998,6 +1114,8 @@
+     /* invalid file */
+     goto exit;
+   }
++  if (file_descriptor->expanded_size > UINT_MAX || file_descriptor->compressed_size > UINT_MAX)
++    goto exit;
+ 
+   if (file_descriptor->link_flags & LINK_PREV)
+   {
+@@ -1102,7 +1220,7 @@
+   UnshieldReader* reader = NULL;
+   FileDescriptor* file_descriptor;
+ 
+-  if (!unshield)
++  if (!unshield || !input_buffer || !output_buffer)
+     goto exit;
+ 
+   if (!(file_descriptor = unshield_get_file_descriptor(unshield, index)))
+@@ -1114,6 +1232,12 @@
+   if ((file_descriptor->flags & UNSHIELD_FILE_INVALID) || 0 == file_descriptor->data_offset)
+   {
+     /* invalid file */
++    goto exit;
++  }
++
++  if (file_descriptor->expanded_size > UINT_MAX || file_descriptor->compressed_size > UINT_MAX)
++  {
++    unshield_error("File %i exceeds the supported extraction size", index);
+     goto exit;
+   }
+ 
+@@ -1176,15 +1300,28 @@
+       size_t input_size = reader->volume_bytes_left;
+       uint8_t* chunk_buffer;
+ 
+-      while (input_size > input_buffer_size) 
++      /* Legacy decompression buffers one cabinet segment at a time. Bound
++         the allocation so a hostile size field cannot request gigabytes. */
++      if (input_size > 256U * 1024U * 1024U)
+       {
+-        input_buffer_size *= 2;
++        unshield_error("Legacy compressed segment is too large");
++        goto exit;
++      }
++      while (input_size > input_buffer_size)
++      {
++        size_t next_size;
++        uint8_t* grown;
++        if (input_buffer_size > SIZE_MAX / 2)
++          goto exit;
++        next_size = input_buffer_size * 2;
+ #if VERBOSE >= 3
+-        unshield_trace("increased input_buffer_size to 0x%x", input_buffer_size);
+-#endif
+-
+-        input_buffer = realloc(input_buffer, input_buffer_size);
+-        UNSHIELD_ASSERT(input_buffer);
++        unshield_trace("increased input_buffer_size to 0x%x", next_size);
++#endif
++        grown = realloc(input_buffer, next_size);
++        if (!grown)
++          goto exit;
++        input_buffer = grown;
++        input_buffer_size = next_size;
+       }
+ 
+       if (!unshield_reader_read(reader, input_buffer, input_size))
+--- a/test/CMakeLists.txt
++++ b/test/CMakeLists.txt
+@@ -12,3 +12,5 @@
+     add_subdirectory(v5/CVE-2015-1386)
+ endif()
+ add_subdirectory(v5/stack_memory_file)
++
++add_subdirectory(security)
+--- a/test/security/CMakeLists.txt
++++ b/test/security/CMakeLists.txt
+@@ -0,0 +1,3 @@
++add_executable(test_header_bounds test_header_bounds.c)
++target_link_libraries(test_header_bounds PRIVATE libunshield)
++add_test(NAME test_header_bounds COMMAND test_header_bounds)
+--- a/test/security/test_header_bounds.c
++++ b/test/security/test_header_bounds.c
+@@ -0,0 +1,165 @@
++#include <stdint.h>
++#include <fcntl.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include "libunshield.h"
++
++#define COMMON_SIZE 20
++#define DESCRIPTOR_SIZE 0x276
++
++static void put32(uint8_t *p, uint32_t value)
++{
++    p[0] = (uint8_t)value;
++    p[1] = (uint8_t)(value >> 8);
++    p[2] = (uint8_t)(value >> 16);
++    p[3] = (uint8_t)(value >> 24);
++}
++
++static int rejects(const char *case_name, uint8_t *bytes, size_t size)
++{
++    char directory[] = "/tmp/unshield-header-test-XXXXXX";
++    char path[512];
++    FILE *file;
++    Unshield *unshield;
++    int ok;
++
++    if (!mkdtemp(directory))
++        return 0;
++    if (snprintf(path, sizeof(path), "%s/data1.hdr", directory) >= (int)sizeof(path))
++        return 0;
++    file = fopen(path, "wb");
++    if (!file)
++        return 0;
++    if (fwrite(bytes, 1, size, file) != size)
++    {
++        fclose(file);
++        unlink(path);
++        rmdir(directory);
++        return 0;
++    }
++    fclose(file);
++
++    {
++        char actual[512];
++        snprintf(actual, sizeof(actual), "%s/data1.cab", directory);
++        unshield = unshield_open(actual);
++        ok = unshield == NULL;
++        if (unshield)
++            unshield_close(unshield);
++    }
++
++    unlink(path);
++    rmdir(directory);
++    if (!ok)
++        fprintf(stderr, "%s: malformed header was accepted\n", case_name);
++    return ok;
++}
++
++static int rejects_oversized_header(void)
++{
++    char directory[] = "/tmp/unshield-large-header-XXXXXX";
++    char path[512];
++    char cabinet[512];
++    uint8_t common[COMMON_SIZE] = {0};
++    int fd;
++    Unshield *unshield;
++    int ok;
++
++    if (!mkdtemp(directory))
++        return 0;
++    snprintf(path, sizeof(path), "%s/data1.hdr", directory);
++    snprintf(cabinet, sizeof(cabinet), "%s/data1.cab", directory);
++    put32(common + 0, 0x28635349);
++    put32(common + 12, COMMON_SIZE);
++    put32(common + 16, DESCRIPTOR_SIZE);
++
++    fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
++    if (fd < 0)
++        return 0;
++    if (write(fd, common, sizeof(common)) != (ssize_t)sizeof(common) ||
++        ftruncate(fd, (off_t)(128U * 1024U * 1024U + 1U)) != 0)
++    {
++        close(fd);
++        unlink(path);
++        rmdir(directory);
++        return 0;
++    }
++    close(fd);
++
++    unshield = unshield_open(cabinet);
++    ok = unshield == NULL;
++    if (unshield)
++        unshield_close(unshield);
++    unlink(path);
++    rmdir(directory);
++    if (!ok)
++        fprintf(stderr, "oversized-header: oversized header was accepted\n");
++    return ok;
++}
++
++int main(void)
++{
++    uint8_t short_header[COMMON_SIZE] = {0};
++    uint8_t *bad_descriptor;
++    uint8_t *bad_component_list;
++    uint8_t *bad_group_list;
++    uint8_t *oversized_table;
++    size_t full_size = COMMON_SIZE + DESCRIPTOR_SIZE + 4;
++    int ok = 1;
++
++    put32(short_header + 0, 0x28635349);
++    put32(short_header + 4, 0);
++    put32(short_header + 8, 0);
++    put32(short_header + 12, UINT32_MAX);
++    put32(short_header + 16, DESCRIPTOR_SIZE);
++    ok &= rejects("descriptor-offset", short_header, sizeof(short_header));
++    ok &= rejects_oversized_header();
++
++    put32(short_header + 12, COMMON_SIZE);
++    put32(short_header + 16, 1);
++    ok &= rejects("short-descriptor", short_header, sizeof(short_header));
++
++    bad_component_list = calloc(1, full_size);
++    bad_group_list = calloc(1, full_size);
++    oversized_table = calloc(1, COMMON_SIZE + DESCRIPTOR_SIZE);
++    if (!bad_component_list || !bad_group_list || !oversized_table)
++        return 2;
++
++    /* A complete descriptor and a one-entry directory table, followed by a bad component list offset. */
++    put32(bad_component_list + 0, 0x28635349);
++    put32(bad_component_list + 12, COMMON_SIZE);
++    put32(bad_component_list + 16, DESCRIPTOR_SIZE);
++    put32(bad_component_list + COMMON_SIZE + 0x0c, DESCRIPTOR_SIZE);
++    put32(bad_component_list + COMMON_SIZE + 0x1c, 1);
++    put32(bad_component_list + COMMON_SIZE + 0x28, 0);
++    put32(bad_component_list + COMMON_SIZE + 0x15a, UINT32_MAX);
++    put32(bad_component_list + COMMON_SIZE + DESCRIPTOR_SIZE, 0);
++    ok &= rejects("component-list-offset", bad_component_list, full_size);
++
++    /* Same layout, but the first file-group list offset is invalid. */
++    put32(bad_group_list + 0, 0x28635349);
++    put32(bad_group_list + 12, COMMON_SIZE);
++    put32(bad_group_list + 16, DESCRIPTOR_SIZE);
++    put32(bad_group_list + COMMON_SIZE + 0x0c, DESCRIPTOR_SIZE);
++    put32(bad_group_list + COMMON_SIZE + 0x1c, 1);
++    put32(bad_group_list + COMMON_SIZE + 0x28, 0);
++    put32(bad_group_list + COMMON_SIZE + 0x3e, UINT32_MAX);
++    put32(bad_group_list + COMMON_SIZE + DESCRIPTOR_SIZE, 0);
++    ok &= rejects("file-group-list-offset", bad_group_list, full_size);
++
++    /* Reject a file table whose entry count would cause unbounded allocation. */
++    put32(oversized_table + 0, 0x28635349);
++    put32(oversized_table + 12, COMMON_SIZE);
++    put32(oversized_table + 16, DESCRIPTOR_SIZE);
++    put32(oversized_table + COMMON_SIZE + 0x0c, DESCRIPTOR_SIZE);
++    put32(oversized_table + COMMON_SIZE + 0x1c, 100001);
++    put32(oversized_table + COMMON_SIZE + 0x28, 100000);
++    ok &= rejects("oversized-file-table", oversized_table, COMMON_SIZE + DESCRIPTOR_SIZE);
++
++    free(bad_component_list);
++    free(bad_group_list);
++    free(oversized_table);
++    return ok ? 0 : 1;
++}
