@@ -1,0 +1,135 @@
+# DRIV3R port helper workflow (handoff v61). Short job (a few minutes), builds NO IPA.
+# Purpose: fetch the open-source helper code the disc/mod installer needs (unshield, 7-Zip C source) and the BCD files
+# that must be edited, test-compile unshield for iPhone, and pack everything into one small download for the AI to read.
+# It downloads NO game files and NO mod files. Every step is non-fatal so the pack is always uploaded.
+name: Probe - fetch helper sources (no IPA)
+on:
+  workflow_dispatch:
+    inputs:
+      bcd_ref:
+        description: 'BCD revision (leave as is: pinned BCD 0.1.1014)'
+        required: false
+        default: 'aacc5d9f0db168c7fd6a2c311c9ba3230dac2d2f'
+concurrency:
+  group: probe-fetch-deps
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: thebcd69/bcd-games
+          ref: ${{ inputs.bcd_ref || 'aacc5d9f0db168c7fd6a2c311c9ba3230dac2d2f' }}
+          submodules: false
+          path: bcd
+
+      - name: Tool versions
+        run: |
+          set +e
+          {
+            echo "== probe started $(date -u +%FT%TZ) on $(sw_vers -productVersion)"
+            xcodebuild -version
+            swift --version 2>&1
+            xcrun --sdk iphoneos --show-sdk-version
+            cmake --version | head -1
+            git --version
+            ls /Applications | grep -i xcode
+          } 2>&1 | tee -a "$GITHUB_WORKSPACE/probe-log.txt"
+
+      - name: Fetch unshield (InstallShield cabinet extractor, MIT)
+        run: |
+          set +e
+          mkdir -p "$GITHUB_WORKSPACE/pack"
+          cd "$GITHUB_WORKSPACE/pack"
+          if git clone https://github.com/twogood/unshield.git unshield; then
+            {
+              echo "== unshield"
+              git -C unshield log -1 --format='commit %H %cI %s'
+              git -C unshield describe --tags --always
+              git -C unshield tag --sort=-creatordate | head -5
+              ls unshield unshield/lib
+            } 2>&1 | tee -a "$GITHUB_WORKSPACE/probe-log.txt"
+            rm -rf unshield/.git
+          else
+            echo "FETCH FAILED: unshield" | tee -a "$GITHUB_WORKSPACE/probe-log.txt"
+          fi
+
+      - name: Fetch 7-Zip C source (public-domain LZMA code, for the .7z mod archive)
+        run: |
+          set +e
+          cd "$GITHUB_WORKSPACE/pack"
+          if git clone --depth 1 https://github.com/ip7z/7zip.git 7zip-src; then
+            {
+              echo "== 7zip"
+              git -C 7zip-src log -1 --format='commit %H %cI %s'
+              ls 7zip-src
+              du -sh 7zip-src/C
+            } 2>&1 | tee -a "$GITHUB_WORKSPACE/probe-log.txt"
+            mkdir -p 7zip
+            cp -R 7zip-src/C 7zip/C
+            cp 7zip-src/DOC/*.txt 7zip/ 2>/dev/null
+            rm -rf 7zip-src
+          else
+            echo "FETCH FAILED: 7zip" | tee -a "$GITHUB_WORKSPACE/probe-log.txt"
+          fi
+
+      - name: Try to compile unshield for iPhone (arm64)
+        run: |
+          set +e
+          cd "$GITHUB_WORKSPACE/pack/unshield" || exit 0
+          {
+            echo "== cmake configure (host, only to see what it generates)"
+            cmake -S . -B /tmp/ubuild -DCMAKE_BUILD_TYPE=Release 2>&1 | tail -40
+            echo "== generated headers"
+            find /tmp/ubuild -name '*.h' | head -20
+            echo "== iPhone compile, one file at a time"
+            SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+            mkdir -p /tmp/uobj
+            for f in lib/*.c; do
+              echo "-- $f"
+              xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=18.0 -isysroot "$SDK" \
+                -DHAVE_CONFIG_H -I lib -I /tmp/ubuild -I /tmp/ubuild/lib -c "$f" -o "/tmp/uobj/$(basename "$f").o" 2>&1 | tail -8
+            done
+            echo "== objects built: $(ls /tmp/uobj | wc -l)"
+          } 2>&1 | tee -a "$GITHUB_WORKSPACE/probe-log.txt"
+
+      - name: Collect the BCD files the installer work must edit
+        run: |
+          set +e
+          cd "$GITHUB_WORKSPACE/bcd"
+          find app tools docs/local-build -type f \( -name '*.swift' -o -name '*.h' -o -name '*.m' -o -name '*.mm' -o -name '*.c' -o -name '*.cpp' -o -name '*.plist' -o -name '*.entitlements' -o -name '*.xcconfig' -o -name 'project.pbxproj' -o -name '*.xcscheme' -o -name 'Contents.json' -o -name '*.py' -o -name 'BUILD-NUMBER' \) 2>/dev/null > "$GITHUB_WORKSPACE/bcd-files.txt"
+          echo "BCD files collected: $(wc -l < "$GITHUB_WORKSPACE/bcd-files.txt")" | tee -a "$GITHUB_WORKSPACE/probe-log.txt"
+          mkdir -p "$GITHUB_WORKSPACE/pack/bcd-1014"
+          tar -cf - -T "$GITHUB_WORKSPACE/bcd-files.txt" | tar -xf - -C "$GITHUB_WORKSPACE/pack/bcd-1014"
+          du -sh "$GITHUB_WORKSPACE/pack/bcd-1014" | tee -a "$GITHUB_WORKSPACE/probe-log.txt"
+
+      - name: Pack
+        if: always()
+        run: |
+          set +e
+          cd "$GITHUB_WORKSPACE"
+          cp probe-log.txt pack/probe-log.txt 2>/dev/null
+          tar -czf probe-pack.tar.gz pack
+          ls -l probe-pack.tar.gz
+          shasum -a 256 probe-pack.tar.gz | tee -a probe-log.txt
+          {
+            echo "### Probe finished"
+            echo ""
+            echo "Download the artifact named probe-pack and send it to the AI."
+            echo ""
+            tail -n 25 probe-log.txt
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-pack
+          path: |
+            probe-pack.tar.gz
+            probe-log.txt
+          retention-days: 7
+          if-no-files-found: error
