@@ -9,12 +9,12 @@ permissions:
 
 jobs:
   inspect-installer:
-    name: Inspect DRIV3R InstallShield cabinet
+    name: Inspect DRIV3R installer
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
 
     steps:
-      - name: Install diagnostic build tools
+      - name: Install diagnostic tools
         shell: bash
         run: |
           set -euo pipefail
@@ -22,50 +22,63 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake git curl zlib1g-dev
 
-      - name: Download DRIV3R cabinet files from Archive.org
+      - name: Download and open DRIV3R ISO
         shell: bash
         run: |
           set -euo pipefail
 
-          BASE="https://archive.org/download/driv3r-rerelease"
-          DISC_DIR="$RUNNER_TEMP/driv3r-installshield"
-          mkdir -p "$DISC_DIR"
-          cd "$DISC_DIR"
+          ISO="$RUNNER_TEMP/DRIV3R.iso"
+          MOUNT="$RUNNER_TEMP/driv3r-disc"
 
-          for file in \
-            data1.hdr \
-            data1.cab \
-            data2.cab \
-            data3.cab \
-            data4.cab \
-            data5.cab \
-            data6.cab \
-            data7.cab \
-            layout.bin
+          mkdir -p "$MOUNT"
+
+          echo "Downloading the original 3.5 GB ISO..."
+          curl --fail --location --retry 4 \
+            --connect-timeout 60 \
+            --output "$ISO" \
+            "https://archive.org/download/driv3r-rerelease/DRIV3R%20-%20Re-release.iso"
+
+          echo "Checking ISO..."
+          ls -lh "$ISO"
+          file "$ISO"
+
+          echo "Mounting ISO read-only..."
+          sudo mount -o loop,ro "$ISO" "$MOUNT"
+
+          echo "Finding InstallShield cabinet files..."
+          HDR="$(find "$MOUNT" -type f -iname data1.hdr -print -quit)"
+
+          if [ -z "$HDR" ]; then
+            echo "::error::data1.hdr not found inside ISO"
+            find "$MOUNT" -maxdepth 3 -type f | head -100
+            exit 1
+          fi
+
+          DISC_DIR="$(dirname "$HDR")"
+          echo "Found installer directory: $DISC_DIR"
+
+          for file in data1.hdr data1.cab data2.cab data3.cab \
+                      data4.cab data5.cab data6.cab data7.cab layout.bin
           do
-            echo "::group::Downloading $file"
-            curl --fail --location --retry 4 --retry-delay 2 \
-              --connect-timeout 30 \
-              --output "$file" \
-              "$BASE/$file"
-            test -s "$file"
-            ls -lh "$file"
-            sha256sum "$file"
-            echo "::endgroup::"
+            if [ ! -f "$DISC_DIR/$file" ]; then
+              echo "::error::Missing $file"
+              exit 1
+            fi
+            ls -lh "$DISC_DIR/$file"
           done
 
-          echo "All requested cabinet metadata files downloaded."
+          echo "$DISC_DIR" > "$RUNNER_TEMP/disc-dir"
 
-      - name: Build the project's pinned Unshield revision
+      - name: Build pinned Unshield
         shell: bash
         run: |
           set -euo pipefail
 
-          git clone https://github.com/twogood/unshield.git "$RUNNER_TEMP/unshield"
-          git -C "$RUNNER_TEMP/unshield" checkout 6f14d7a7a8273ba0fffb21bfd4d0c3736c4eb9ce
+          git clone https://github.com/twogood/unshield.git \
+            "$RUNNER_TEMP/unshield"
 
-          echo "Unshield source revision:"
-          git -C "$RUNNER_TEMP/unshield" rev-parse HEAD
+          git -C "$RUNNER_TEMP/unshield" checkout \
+            6f14d7a7a8273ba0fffb21bfd4d0c3736c4eb9ce
 
           cmake -S "$RUNNER_TEMP/unshield" \
             -B "$RUNNER_TEMP/unshield/build" \
@@ -74,51 +87,47 @@ jobs:
             -DBUILD_TESTING=OFF
 
           cmake --build "$RUNNER_TEMP/unshield/build" \
-            --target unshield \
-            --parallel 2
+            --target unshield --parallel 2
 
-          UNSHIELD_BIN="$(find "$RUNNER_TEMP/unshield/build" \
+          BIN="$(find "$RUNNER_TEMP/unshield/build" \
             -type f -name unshield -perm -111 -print -quit)"
 
-          if [ -z "$UNSHIELD_BIN" ]; then
-            echo "::error::The Unshield executable was not produced."
-            find "$RUNNER_TEMP/unshield/build" -maxdepth 4 -type f -print
+          if [ -z "$BIN" ]; then
+            echo "::error::Unshield executable not found"
             exit 1
           fi
 
-          echo "$UNSHIELD_BIN" > "$RUNNER_TEMP/unshield-bin-path"
-          "$UNSHIELD_BIN" -V
+          echo "$BIN" > "$RUNNER_TEMP/unshield-bin-path"
+          "$BIN" -V
 
-      - name: List components, groups and cabinet file records
+      - name: Inspect InstallShield records
         shell: bash
         run: |
           set -euo pipefail
 
-          DISC_DIR="$RUNNER_TEMP/driv3r-installshield"
-          UNSHIELD_BIN="$(cat "$RUNNER_TEMP/unshield-bin-path")"
+          DISC_DIR="$(cat "$RUNNER_TEMP/disc-dir")"
+          BIN="$(cat "$RUNNER_TEMP/unshield-bin-path")"
+
           cd "$DISC_DIR"
 
-          echo "::group::InstallShield components"
-          "$UNSHIELD_BIN" -D 2 c data1.cab 2>&1 | tee components.txt
-          echo "::endgroup::"
+          echo "===== COMPONENTS ====="
+          "$BIN" -D 2 c data1.cab 2>&1 | tee "$RUNNER_TEMP/components.txt"
 
-          echo "::group::InstallShield file groups"
-          "$UNSHIELD_BIN" -D 2 g data1.cab 2>&1 | tee groups.txt
-          echo "::endgroup::"
+          echo "===== FILE GROUPS ====="
+          "$BIN" -D 2 g data1.cab 2>&1 | tee "$RUNNER_TEMP/groups.txt"
 
-          echo "::group::Searching the complete file table for _isUser.dll"
-          "$UNSHIELD_BIN" -D 2 l data1.cab > file-list.txt 2>&1
+          echo "===== FILE RECORDS ====="
+          "$BIN" -D 2 l data1.cab \
+            > "$RUNNER_TEMP/file-list.txt" 2>&1
 
-          if grep -in -C 4 -- '_isUser\.dll' file-list.txt; then
-            echo "Found the matching file-table record(s) above."
-          else
-            echo "No _isUser.dll entry was printed by the Unshield file listing."
-            echo "Last 60 lines of the listing for diagnostic context:"
-            tail -n 60 file-list.txt
-          fi
+          echo "===== SEARCHING FOR _isUser.dll ====="
 
-          MATCH_COUNT="$(grep -Eic -- '_isUser\.dll' file-list.txt || true)"
-          echo "Case-insensitive _isUser.dll listing matches: $MATCH_COUNT"
-          echo "::endgroup::"
+          grep -in -C 5 -- '_isUser\.dll' \
+            "$RUNNER_TEMP/file-list.txt" || true
 
-          echo "Diagnostic complete. No game installer executable was run."
+          echo "===== ALL MATCHING RECORDS ====="
+          grep -in -- '_isUser\.dll' \
+            "$RUNNER_TEMP/file-list.txt" || true
+
+          echo "===== FINISHED ====="
+          echo "No installer executable was run."
