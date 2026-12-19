@@ -1,0 +1,124 @@
+
+name: DRIV3R InstallShield duplicate-path diagnostic
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect-installer:
+    name: Inspect DRIV3R InstallShield cabinet
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Install diagnostic build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake git curl zlib1g-dev
+
+      - name: Download DRIV3R cabinet files from Archive.org
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          BASE="https://archive.org/download/driv3r-rerelease"
+          DISC_DIR="$RUNNER_TEMP/driv3r-installshield"
+          mkdir -p "$DISC_DIR"
+          cd "$DISC_DIR"
+
+          for file in \
+            data1.hdr \
+            data1.cab \
+            data2.cab \
+            data3.cab \
+            data4.cab \
+            data5.cab \
+            data6.cab \
+            data7.cab \
+            layout.bin
+          do
+            echo "::group::Downloading $file"
+            curl --fail --location --retry 4 --retry-delay 2 \
+              --connect-timeout 30 \
+              --output "$file" \
+              "$BASE/$file"
+            test -s "$file"
+            ls -lh "$file"
+            sha256sum "$file"
+            echo "::endgroup::"
+          done
+
+          echo "All requested cabinet metadata files downloaded."
+
+      - name: Build the project's pinned Unshield revision
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone https://github.com/twogood/unshield.git "$RUNNER_TEMP/unshield"
+          git -C "$RUNNER_TEMP/unshield" checkout 6f14d7a7a8273ba0fffb21bfd4d0c3736c4eb9ce
+
+          echo "Unshield source revision:"
+          git -C "$RUNNER_TEMP/unshield" rev-parse HEAD
+
+          cmake -S "$RUNNER_TEMP/unshield" \
+            -B "$RUNNER_TEMP/unshield/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DUSE_OUR_OWN_MD5=ON \
+            -DBUILD_TESTING=OFF
+
+          cmake --build "$RUNNER_TEMP/unshield/build" \
+            --target unshield \
+            --parallel 2
+
+          UNSHIELD_BIN="$(find "$RUNNER_TEMP/unshield/build" \
+            -type f -name unshield -perm -111 -print -quit)"
+
+          if [ -z "$UNSHIELD_BIN" ]; then
+            echo "::error::The Unshield executable was not produced."
+            find "$RUNNER_TEMP/unshield/build" -maxdepth 4 -type f -print
+            exit 1
+          fi
+
+          echo "$UNSHIELD_BIN" > "$RUNNER_TEMP/unshield-bin-path"
+          "$UNSHIELD_BIN" -V
+
+      - name: List components, groups and cabinet file records
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DISC_DIR="$RUNNER_TEMP/driv3r-installshield"
+          UNSHIELD_BIN="$(cat "$RUNNER_TEMP/unshield-bin-path")"
+          cd "$DISC_DIR"
+
+          echo "::group::InstallShield components"
+          "$UNSHIELD_BIN" -D 2 c data1.cab 2>&1 | tee components.txt
+          echo "::endgroup::"
+
+          echo "::group::InstallShield file groups"
+          "$UNSHIELD_BIN" -D 2 g data1.cab 2>&1 | tee groups.txt
+          echo "::endgroup::"
+
+          echo "::group::Searching the complete file table for _isUser.dll"
+          "$UNSHIELD_BIN" -D 2 l data1.cab > file-list.txt 2>&1
+
+          if grep -in -C 4 -- '_isUser\.dll' file-list.txt; then
+            echo "Found the matching file-table record(s) above."
+          else
+            echo "No _isUser.dll entry was printed by the Unshield file listing."
+            echo "Last 60 lines of the listing for diagnostic context:"
+            tail -n 60 file-list.txt
+          fi
+
+          MATCH_COUNT="$(grep -Eic -- '_isUser\.dll' file-list.txt || true)"
+          echo "Case-insensitive _isUser.dll listing matches: $MATCH_COUNT"
+          echo "::endgroup::"
+
+          echo "Diagnostic complete. No game installer executable was run."
