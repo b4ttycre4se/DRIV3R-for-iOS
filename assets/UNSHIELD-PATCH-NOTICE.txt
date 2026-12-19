@@ -1,0 +1,17 @@
+Unshield 1.6.2 — DRIV3R iOS port
+
+Upstream project: https://github.com/twogood/unshield
+Pinned upstream commit: 6f14d7a7a8273ba0fffb21bfd4d0c3736c4eb9ce
+Upstream author: Copyright (c) 2003 David Eriksson
+License: MIT. The complete upstream permission notice is bundled as Unshield-MIT-LICENSE.txt.
+
+Changes made for this port on 2026-12-19:
+- Bounds-check CAB descriptor, file-table, component and file-group offsets before reading.
+- Bound descriptor-list traversal, header size and table allocation.
+- Require in-header string terminators before decoding.
+- Validate file-descriptor and cabinet-volume data ranges.
+- Restrict external-file lookup to safe relative paths beneath the cabinet directory.
+- Bound legacy compressed-segment allocations and check allocation/write failures.
+- Add malformed-header regression tests.
+
+The source patch is supplied in patches/unshield-header-bounds-v1.patch in the DRIV3R workflow repository. The installer extracts cabinet contents only; it never executes the disc's setup.exe.
