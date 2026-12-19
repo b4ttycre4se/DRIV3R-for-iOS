@@ -2,6 +2,7 @@
 # Modified: owner-only repo guard removed; OTA signing/private-bucket steps replaced by an unsigned-IPA artifact upload; permissions contents: read.
 # Variant: LEAN - 676 check-only steps removed (they only validate, never modify the tree).
 # runs-on changed macos-15 -> macos-26 (macos-15 images carry Xcode 16.x; BCD needs the iOS 26 SDK). NOT YET RUN. Needs a PUBLIC repo for free standard macOS runners; job cap is 6 h and this workflow's timeout is 360 min.
+# v26 CHANGE: runs-on macos-26 -> xcode-27 (GitHub's Xcode 27 runner image, GA 2026-10-15): run 3's Archive failed with 'cannot find type UISceneAccessoryRegistration' (iOS 27 SDK type; the official 0.1.1014 IPA was built with iphoneos27.2).
 # v25 CHANGE: the Metal Shader Converter step now fetches the iOS library from BCD's official release IPA (see that step).
 # v18 CHANGE: removed all 70 'python3 tests/host/check-*.py' validation lines inside kept steps (first run failed at 34m on check-vulkan-wow64.py: docs/VULKAN.md not found in the public BCD checkout). Patch/build/grep commands are unchanged.
 # Portions copyright 2026 Connor Gow: code taken from https://github.com/willfaust/Madeira (pull request #462)
@@ -33,7 +34,7 @@ concurrency:
 jobs:
   build:
     # FORK: the owner-only repository guard was removed so this runs in a user's fork.
-    runs-on: macos-26
+    runs-on: xcode-27
     # contents: write only so the token can see DRAFT releases, which is where
     # the Metal Shader Converter installer is kept (drafts are not public).
     # Nothing in this job creates, edits or pushes anything.
