@@ -230,8 +230,16 @@ jobs:
           #include <stdio.h>
           #include <stdlib.h>
           #include <string.h>
-          #include <strings.h>
           #include <libunshield.h>
+
+          static int has_high(const char *s)
+          {
+              for (; s && *s; s++) {
+                  if ((unsigned char)*s >= 0x80)
+                      return 1;
+              }
+              return 0;
+          }
 
           int main(int argc, char **argv)
           {
@@ -247,55 +255,39 @@ jobs:
               }
 
               int n = unshield_file_count(u);
-              printf("file_count=%d directory_count=%d\n", n, unshield_directory_count(u));
+              printf("INFO\t%d\t%d\n", n, unshield_directory_count(u));
 
-              char **paths = calloc((size_t)n, sizeof(char *));
-              if (!paths)
-                  return 1;
-
-              printf("\n===== _isUser.dll RECORDS =====\n");
+              int shown = 0;
               for (int i = 0; i < n; i++) {
                   const char *name = unshield_file_name(u, i);
                   int d = unshield_file_directory(u, i);
                   const char *dn = (d >= 0) ? unshield_directory_name(u, d) : NULL;
 
-                  size_t len = strlen(dn ? dn : "") + strlen(name ? name : "") + 2;
-                  paths[i] = malloc(len);
-                  snprintf(paths[i], len, "%s/%s", dn ? dn : "", name ? name : "");
-                  for (char *c = paths[i]; *c; c++) {
-                      if (*c >= 'A' && *c <= 'Z')
-                          *c = (char)(*c + 32);
-                  }
+                  printf("REC\t%d\t%d\t%s\t%s\t%zu\n", i, d,
+                         dn ? dn : "", name ? name : "", unshield_file_size(u, i));
 
-                  if (name && strcasecmp(name, "_isUser.dll") == 0) {
-                      printf("record=%d valid=%d directory_id=%d directory=[%s] filename=[%s] size=%zu swift_relative=[%s]\n",
-                             i, unshield_file_is_valid(u, i), d, dn ? dn : "(null)",
-                             name, unshield_file_size(u, i), paths[i]);
+                  if (has_high(name) && shown < 20) {
+                      printf("NONASCII\t%d\t", i);
+                      for (const char *c = name; *c; c++)
+                          printf("%02x", (unsigned char)*c);
+                      printf("\n");
+                      shown++;
                   }
               }
 
-              printf("\n===== ALL DUPLICATE directory+filename PATHS (case-folded) =====\n");
-              int dup_groups = 0;
-              char *done = calloc((size_t)n, 1);
-              for (int i = 0; i < n; i++) {
-                  if (done[i])
-                      continue;
-                  int count = 1;
-                  for (int j = i + 1; j < n; j++) {
-                      if (!done[j] && strcmp(paths[i], paths[j]) == 0) {
-                          if (count == 1)
-                              printf("DUP %s: records %d", paths[i], i);
-                          printf(",%d", j);
-                          done[j] = 1;
-                          count++;
-                      }
+          #ifdef WITH_COMPONENT_API
+              int cc = unshield_component_count(u);
+              for (int c = 0; c < cc; c++) {
+                  const char *cn = unshield_component_name(u, c);
+                  printf("COMP\t%d\t%s", c, cn ? cn : "(null)");
+                  int gc = unshield_component_file_group_count(u, c);
+                  for (int g = 0; g < gc; g++) {
+                      const char *gn = unshield_component_file_group_name(u, c, g);
+                      printf("\t%s", gn ? gn : "(null)");
                   }
-                  if (count > 1) {
-                      printf(" (x%d)\n", count);
-                      dup_groups++;
-                  }
+                  printf("\n");
               }
-              printf("duplicate path groups: %d (of %d records)\n", dup_groups, n);
+          #endif
 
               unshield_close(u);
               return 0;
@@ -310,13 +302,26 @@ jobs:
           fi
           echo "Using library: $LIB"
 
-          gcc -O1 -o "$RUNNER_TEMP/dump_records" "$RUNNER_TEMP/dump_records.c" \
-            -I"$U/lib" -I"$U/build/lib" \
-            "$LIB" -lz -Wl,-rpath,"$(dirname "$LIB")"
+          echo "Component-related lines in libunshield.h:"
+          grep -n -i 'component' "$U/lib/libunshield.h" || echo "(none found)"
+
+          build() {
+            gcc -O1 "$@" -o "$RUNNER_TEMP/dump_records" "$RUNNER_TEMP/dump_records.c" \
+              -I"$U/lib" -I"$U/build/lib" \
+              "$LIB" -lz -Wl,-rpath,"$(dirname "$LIB")"
+          }
+
+          if build -DWITH_COMPONENT_API; then
+            echo "Compiled WITH the component API."
+          else
+            echo "::warning::Component API not available as guessed; compiling without it."
+            build
+            echo "Compiled WITHOUT the component API."
+          fi
 
           echo "$RUNNER_TEMP/dump_records" > "$RUNNER_TEMP/dump-bin-path"
 
-      - name: Print components and which file groups each one uses
+      - name: Map components to file groups and records
         timeout-minutes: 3
         shell: bash
         run: |
@@ -324,45 +329,110 @@ jobs:
 
           DISC="$(cat "$RUNNER_TEMP/driv3r-cabinet-dir")"
           BIN="$(cat "$RUNNER_TEMP/unshield-bin-path")"
+          DUMP="$(cat "$RUNNER_TEMP/dump-bin-path")"
           cd "$DISC"
 
-          echo "===== COMPONENTS (unshield c) ====="
-          timeout 60 "$BIN" c data1.cab 2>/dev/null > "$RUNNER_TEMP/comp-raw.txt" || true
-          cat "$RUNNER_TEMP/comp-raw.txt"
-          grep -v -E '^Cabinet:|components$|^-+$' "$RUNNER_TEMP/comp-raw.txt" \
-            > "$RUNNER_TEMP/comp-names.txt" || true
+          timeout 120 "$DUMP" data1.cab \
+            > "$RUNNER_TEMP/dump-stdout.txt" 2> "$RUNNER_TEMP/dump-stderr.txt"
+
+          grep -o 'first file = [0-9]*, last file = [0-9]*' "$RUNNER_TEMP/dump-stderr.txt" \
+            | sed -E 's/first file = ([0-9]+), last file = ([0-9]+)/\1 \2/' \
+            > "$RUNNER_TEMP/group-ranges.txt"
+          timeout 60 "$BIN" g data1.cab 2>/dev/null \
+            | grep -v -E '^Cabinet:|file groups$|^-+$' \
+            > "$RUNNER_TEMP/group-names.txt" || true
+
+          cat > "$RUNNER_TEMP/analyse.py" <<'PY'
+          import sys
+
+          tmp = sys.argv[1]
+
+
+          def rd(p):
+              with open(p, encoding="latin-1") as fh:
+                  return fh.read().splitlines()
+
+
+          def fold(s):
+              return "".join(c.lower() if c < "\x80" else c for c in s)
+
+
+          recs = {}
+          comps = []
+          nonascii = []
+          for line in rd(tmp + "/dump-stdout.txt"):
+              p = line.split("\t")
+              if p[0] == "REC" and len(p) >= 6:
+                  recs[int(p[1])] = (p[3], p[4], p[5])
+              elif p[0] == "COMP" and len(p) >= 3:
+                  comps.append((p[2], p[3:]))
+              elif p[0] == "NONASCII" and len(p) >= 3:
+                  nonascii.append((p[1], p[2]))
+
+          names = [n for n in rd(tmp + "/group-names.txt") if n.strip()]
+          ranges = [tuple(int(x) for x in l.split()) for l in rd(tmp + "/group-ranges.txt") if l.strip()]
+          grange = dict(zip(names, ranges))
+
+          print("records=%d components=%d group_names=%d group_ranges=%d"
+                % (len(recs), len(comps), len(names), len(ranges)))
+
+
+          def path(i):
+              d, n, _ = recs[i]
+              return fold(d + "/" + n)
+
+
+          def analyse(label, groups):
+              idx = []
+              missing = []
+              for g in groups:
+                  r = grange.get(g)
+                  if r is None:
+                      missing.append(g)
+                      continue
+                  idx.extend(range(r[0], r[1] + 1))
+              seen = {}
+              for i in idx:
+                  seen.setdefault(path(i), []).append(i)
+              dups = sum(1 for v in seen.values() if len(v) > 1)
+              isuser = sum(1 for i in idx if recs[i][1].lower() == "_isuser.dll")
+              extra = (" MISSING_RANGE=" + ";".join(missing)) if missing else ""
+              print("[%s] groups=%d records=%d duplicate_paths=%d isuser=%d%s"
+                    % (label, len(groups), len(idx), dups, isuser, extra))
+
+
+          if not comps:
+              print("NO COMPONENT DATA: component API was not available in this build.")
+          for name, groups in comps:
+              analyse(name, groups)
+              print("   groups: " + "; ".join(groups))
+
+          data_groups = sorted({g for n, gs in comps if n.startswith("<Data>") for g in gs})
+          support_groups = sorted({g for n, gs in comps if n.startswith("<Support>") for g in gs})
+          if comps:
+              print()
+              analyse("UNION of <Data> components", data_groups)
+              analyse("UNION of <Support> components", support_groups)
+
+          print()
+          for rec, hx in nonascii[:20]:
+              print("NONASCII record=%s hex=%s" % (rec, hx))
+          PY
+
+          echo "===== COMPONENT -> GROUP -> RECORD ANALYSIS ====="
+          python3 "$RUNNER_TEMP/analyse.py" "$RUNNER_TEMP"
 
           echo
-          echo "===== PER-COMPONENT SUMMARY ====="
-          echo "(files / distinct groups / duplicate paths / _isUser.dll records)"
-          while IFS= read -r c; do
-            [ -z "$c" ] && continue
-            timeout 60 "$BIN" -c "$c" l data1.cab 2>/dev/null \
-              | grep -E '^ *[0-9]+ ' > "$RUNNER_TEMP/comp-files.txt" || true
-            files=$(wc -l < "$RUNNER_TEMP/comp-files.txt")
-            groups=$(sed -E 's/^ *[0-9]+ +//' "$RUNNER_TEMP/comp-files.txt" \
-              | awk -F'\\' '{print $1}' | sort -u | wc -l)
-            dups=$(sed -E 's/^ *[0-9]+ +[^\\]*\\//' "$RUNNER_TEMP/comp-files.txt" \
-              | tr 'A-Z' 'a-z' | sort | uniq -d | wc -l)
-            isuser=$(grep -c -i '_isUser\.dll' "$RUNNER_TEMP/comp-files.txt" || true)
-            echo "[$c] files=$files groups=$groups duplicate_paths=$dups isuser=$isuser"
-          done < "$RUNNER_TEMP/comp-names.txt"
-
-          echo
-          echo "===== GROUPS USED BY EACH COMPONENT ====="
-          while IFS= read -r c; do
-            [ -z "$c" ] && continue
-            timeout 60 "$BIN" -c "$c" l data1.cab 2>/dev/null \
-              | grep -E '^ *[0-9]+ ' > "$RUNNER_TEMP/comp-files.txt" || true
-            list=$(sed -E 's/^ *[0-9]+ +//' "$RUNNER_TEMP/comp-files.txt" \
-              | awk -F'\\' '{print $1}' | sort -u | paste -sd ';' -)
-            echo "[$c] $list"
-          done < "$RUNNER_TEMP/comp-names.txt"
-
-          echo
-          echo "===== RAW BYTES OF THE NON-ASCII FILENAME (Language Independent Intel 32 Files) ====="
-          timeout 60 "$BIN" -g '<Support>Language Independent Intel 32 Files' l data1.cab 2>/dev/null \
-            | grep -E '^ *[0-9]+ ' | od -An -c | head -n 20 || true
+          echo "===== CLI SELECTOR PROBES (stderr shown) ====="
+          probe() {
+            echo "--- unshield $* l data1.cab ---"
+            timeout 60 "$BIN" "$@" l data1.cab 2>&1 | head -n 6 || true
+          }
+          probe -c '<Data>\EUROPE'
+          probe -c '<Data>'
+          probe -g 'EUROPE'
+          probe -g '<Support>English Files'
+          probe -g 'English Files'
 
           echo
           echo "No setup.exe or other installer executable was run."
