@@ -100,6 +100,7 @@ jobs:
           root_size = struct.unpack("<I", root[10:14])[0]
 
           found = {}
+          listing = []
           seen = set()
           queue = [("", root_ext, root_size)]
           while queue:
@@ -108,12 +109,17 @@ jobs:
                   continue
               seen.add(ext)
               for name, e, s, is_dir in read_dir(ext, size):
+                  listing.append((prefix + "/" + name + ("/" if is_dir else ""), s))
                   if is_dir:
                       if len(prefix.split("/")) < 6:
                           queue.append((prefix + "/" + name, e, s))
                   elif name in ("data1.hdr", "data1.cab"):
                       found[name] = (prefix + "/" + name, e, s)
                       print("Found %s at extent %d, %d bytes" % (prefix + "/" + name, e, s))
+
+          print("ISO FILE TREE (%d entries, names lower-cased, first 300):" % len(listing))
+          for pth, sz in listing[:300]:
+              print("  %s  %d" % (pth, sz))
 
           if "data1.hdr" not in found:
               raise SystemExit("data1.hdr is not on the ISO; header may live inside data1.cab.")
@@ -495,6 +501,23 @@ jobs:
               nm = recs[i][2].lower()
               if recs[i][0] and (nm.endswith(".exe") or nm.startswith("driv3r")):
                   print("  " + tag(i) + " dir=[" + recs[i][1] + "] name=" + recs[i][2] + " size=" + recs[i][3])
+
+          print()
+          print("===== valid root-level records (empty directory) =====")
+          shown = 0
+          for i in sorted(recs):
+              if recs[i][0] and recs[i][1] == "":
+                  print("  " + tag(i) + " name=" + recs[i][2] + " size=" + recs[i][3])
+                  shown += 1
+                  if shown >= 80:
+                      print("  ... (truncated)")
+                      break
+
+          print()
+          print("===== 15 largest valid records =====")
+          big = sorted((i for i in recs if recs[i][0]), key=lambda i: -int(recs[i][3]))[:15]
+          for i in big:
+              print("  " + tag(i) + " dir=[" + recs[i][1] + "] name=" + recs[i][2] + " size=" + recs[i][3])
 
           if comps:
               gidx = {gn: (f, l) for gn, f, l in grps}
