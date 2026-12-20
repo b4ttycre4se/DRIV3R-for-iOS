@@ -4,6 +4,7 @@
 # Runner: xcode-27 (GA, macOS 27 / Xcode 27 / iOS 27 SDK, arm64). Standard public runner is M1/7 GB RAM/14 GB disk; large build may hit resource/time limits. Job timeout is 360 min. NOT YET RUN.
 # Workflow file is below GitHub's 500 KB limit; each individual run block must also stay within 21,000 characters.
 # v83 CHANGE: set CMAKE_MACOSX_BUNDLE=OFF only for the iOS Unshield cross-configure; iOS defaults executable targets to app bundles, but Unshield installs its CLI with RUNTIME DESTINATION only. The iOS build needs libunshield.a, not a bundled CLI.
+# v87 CHANGE (handoff v148): build 1020 linked, but the app stopped with "no UTF-8 locale available" (iOS offers no UTF-8 locale to setlocale). libarchive's archive_string.c now gets nl_langinfo(CODESET) replaced by "UTF-8" at build time (asserted), and the wrapper no longer requires a locale.
 # v86 CHANGE (handoff v147): run #9 failed at the final link with undefined _d3r7z_extract (driv3r_7z.c was not in the link when added through the Sources phase). The wrapper is now compiled in its own step into libdriv3r7z.a (nm-checked) and linked through the Frameworks phase like libunshield.a; the Archive step failure dump now shows the objects behind an undefined symbol.
 # v85 CHANGE (handoff v135): two new steps after the Unshield step build xz 5.8.4 (sha256 checked) and libarchive 3.8.11 (commit checked) as static iOS arm64 libraries and add the streaming 7z extractor driv3r_7z.c (host-tested only, handoff v135); licences copied. Nothing calls it yet.
 # v84 CHANGE: make Unshield's bundled md5 OBJECT-library objects actual sources of the static libunshield archive. Linking OBJECTS through target_link_libraries did not place md5c.c.o in libunshield.a, leaving _MD5Init/_MD5Update undefined at Xcode archive time. Verify those definitions exist in the arm64 archive before Xcode runs.
@@ -302,6 +303,22 @@ jobs:
           git clone https://github.com/libarchive/libarchive.git research/libarchive
           git -C research/libarchive checkout --detach "$LA_COMMIT"
           test "$(git -C research/libarchive rev-parse HEAD)" = "$LA_COMMIT" || { echo "::error::libarchive commit mismatch"; exit 1; }
+          # v87: iOS has no UTF-8 locale for setlocale, and libarchive converts the 7z's UTF-16 names to the locale's charset.
+          # Make that charset UTF-8 outright (checked after the commit pin above; stops with context if the text is not found).
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("research/libarchive/libarchive/archive_string.c")
+          s = p.read_text(encoding="utf-8")
+          n = s.count("nl_langinfo(CODESET)")
+          print(f"archive_string.c: nl_langinfo(CODESET) occurs {n} time(s)")
+          if n < 1:
+              for i, line in enumerate(s.splitlines(), 1):
+                  if "nl_langinfo" in line or "locale_charset" in line or "default_iconv_charset" in line:
+                      print(i, line)
+              raise SystemExit("libarchive charset patch: anchor not found")
+          p.write_text(s.replace("nl_langinfo(CODESET)", '"UTF-8"'), encoding="utf-8")
+          PY
+          grep -n 'return "UTF-8"' research/libarchive/libarchive/archive_string.c | head -5
 
           IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           COMMON=(-DCMAKE_SYSTEM_NAME=iOS "-DCMAKE_OSX_SYSROOT=$IOS_SDK" -DCMAKE_OSX_ARCHITECTURES=arm64
@@ -449,7 +466,7 @@ jobs:
               if (!archive_path || !dest) { fail(res, "bad arguments%s%s", "", 0); return 1; }
               if (!prefix) prefix = "";
               size_t plen = strlen(prefix);
-              if (!set_utf8_locale()) { fail(res, "no UTF-8 locale available%s%s", "", 0); return 1; }
+              (void)set_utf8_locale();  /* v87: optional; libarchive is built to use UTF-8 without a locale */
 
               struct archive *a = archive_read_new();
               if (!a) { fail(res, "out of memory%s%s", "", 0); return 1; }
