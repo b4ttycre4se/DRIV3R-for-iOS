@@ -316,7 +316,7 @@ jobs:
 
           echo "$RUNNER_TEMP/dump_records" > "$RUNNER_TEMP/dump-bin-path"
 
-      - name: Print real directory metadata and file-group listing for _isUser.dll
+      - name: Print components and which file groups each one uses
         timeout-minutes: 3
         shell: bash
         run: |
@@ -324,41 +324,45 @@ jobs:
 
           DISC="$(cat "$RUNNER_TEMP/driv3r-cabinet-dir")"
           BIN="$(cat "$RUNNER_TEMP/unshield-bin-path")"
-          DUMP="$(cat "$RUNNER_TEMP/dump-bin-path")"
           cd "$DISC"
 
-          echo "===== REAL DIRECTORY METADATA (same API calls as Swift) ====="
-          timeout 120 "$DUMP" data1.cab \
-            > "$RUNNER_TEMP/dump-stdout.txt" 2> "$RUNNER_TEMP/dump-stderr.txt"
-
-          echo "--- dumper results (stdout only; first 60 lines) ---"
-          head -n 60 "$RUNNER_TEMP/dump-stdout.txt"
-          echo "--- dumper results (last 3 lines) ---"
-          tail -n 3 "$RUNNER_TEMP/dump-stdout.txt"
+          echo "===== COMPONENTS (unshield c) ====="
+          timeout 60 "$BIN" c data1.cab 2>/dev/null > "$RUNNER_TEMP/comp-raw.txt" || true
+          cat "$RUNNER_TEMP/comp-raw.txt"
+          grep -v -E '^Cabinet:|components$|^-+$' "$RUNNER_TEMP/comp-raw.txt" \
+            > "$RUNNER_TEMP/comp-names.txt" || true
 
           echo
-          echo "===== GROUP NAME / FILE INDEX RANGE TABLE ====="
-          echo "(assumes the library log order equals the 'unshield g' order; format: n|name|first last)"
-          grep -o 'first file = [0-9]*, last file = [0-9]*' "$RUNNER_TEMP/dump-stderr.txt" \
-            | sed -E 's/first file = ([0-9]+), last file = ([0-9]+)/\1 \2/' \
-            > "$RUNNER_TEMP/group-ranges.txt"
-          timeout 60 "$BIN" g data1.cab 2>/dev/null \
-            | grep -v -E '^Cabinet:|file groups$' \
-            > "$RUNNER_TEMP/group-names.txt" || true
-          echo "names: $(wc -l < "$RUNNER_TEMP/group-names.txt") ranges: $(wc -l < "$RUNNER_TEMP/group-ranges.txt")"
-          paste -d '|' "$RUNNER_TEMP/group-names.txt" "$RUNNER_TEMP/group-ranges.txt" | nl -ba -v0 -s'|'
+          echo "===== PER-COMPONENT SUMMARY ====="
+          echo "(files / distinct groups / duplicate paths / _isUser.dll records)"
+          while IFS= read -r c; do
+            [ -z "$c" ] && continue
+            timeout 60 "$BIN" -c "$c" l data1.cab 2>/dev/null \
+              | grep -E '^ *[0-9]+ ' > "$RUNNER_TEMP/comp-files.txt" || true
+            files=$(wc -l < "$RUNNER_TEMP/comp-files.txt")
+            groups=$(sed -E 's/^ *[0-9]+ +//' "$RUNNER_TEMP/comp-files.txt" \
+              | awk -F'\\' '{print $1}' | sort -u | wc -l)
+            dups=$(sed -E 's/^ *[0-9]+ +[^\\]*\\//' "$RUNNER_TEMP/comp-files.txt" \
+              | tr 'A-Z' 'a-z' | sort | uniq -d | wc -l)
+            isuser=$(grep -c -i '_isUser\.dll' "$RUNNER_TEMP/comp-files.txt" || true)
+            echo "[$c] files=$files groups=$groups duplicate_paths=$dups isuser=$isuser"
+          done < "$RUNNER_TEMP/comp-names.txt"
 
           echo
-          echo "===== FILE GROUPS (unshield g) ====="
-          timeout 60 "$BIN" g data1.cab 2>&1 | head -n 80 || true
+          echo "===== GROUPS USED BY EACH COMPONENT ====="
+          while IFS= read -r c; do
+            [ -z "$c" ] && continue
+            timeout 60 "$BIN" -c "$c" l data1.cab 2>/dev/null \
+              | grep -E '^ *[0-9]+ ' > "$RUNNER_TEMP/comp-files.txt" || true
+            list=$(sed -E 's/^ *[0-9]+ +//' "$RUNNER_TEMP/comp-files.txt" \
+              | awk -F'\\' '{print $1}' | sort -u | paste -sd ';' -)
+            echo "[$c] $list"
+          done < "$RUNNER_TEMP/comp-names.txt"
 
           echo
-          echo "===== CLI LISTING, _isUser.dll ONLY (group prefix shown by CLI) ====="
-          timeout 120 "$BIN" l data1.cab 2>&1 | grep -i -- '_isUser\.dll' || true
+          echo "===== RAW BYTES OF THE NON-ASCII FILENAME (Language Independent Intel 32 Files) ====="
+          timeout 60 "$BIN" -g '<Support>Language Independent Intel 32 Files' l data1.cab 2>/dev/null \
+            | grep -E '^ *[0-9]+ ' | od -An -c | head -n 20 || true
 
           echo
-          echo "===== INTERPRETATION ====="
-          echo "directory_id/directory= are the real directory metadata used by the Swift API calls."
-          echo "swift_relative= mirrors Swift's directory + filename path construction."
-          echo "CLI listing prefixes are file-group names, not necessarily directories."
           echo "No setup.exe or other installer executable was run."
