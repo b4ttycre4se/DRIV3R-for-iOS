@@ -324,8 +324,8 @@ jobs:
             -DENABLE_NETTLE=OFF -DENABLE_MBEDTLS=OFF -DENABLE_ICONV=OFF -DENABLE_ACL=OFF -DENABLE_XATTR=OFF \
             -DENABLE_CAT=OFF -DENABLE_CPIO=OFF -DENABLE_TAR=OFF -DENABLE_UNZIP=OFF \
             -DENABLE_TEST=OFF -DENABLE_INSTALL=OFF -DENABLE_WERROR=OFF \
-            -DHAVE_FUTIMESAT=0
-          # futimesat does not exist on iOS (the try-compile check cannot tell); -k lists every compile error in one run.
+            -DHAVE_FUTIMESAT=0 -DHAVE__FSEEKI64=0 -DHAVE__GET_TIMEZONE=0 -DHAVE_CYGWIN_CONV_PATH=0
+          # futimesat and the Windows _fseeki64 do not exist on iOS (the try-compile checks cannot tell); -k lists every compile error in one run.
           cmake --build build/libarchive-ios --target archive_static --parallel 2 -- -k
           LA_LIB="$(find "$PWD/build/libarchive-ios" -name libarchive.a | head -1)"
           test -s "$LA_LIB" || { echo "::error::libarchive.a was not built"; exit 1; }
