@@ -1,0 +1,203 @@
+name: DRIV3R InstallShield directory and file-group diagnostic
+
+'on':
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect-installer:
+    name: Inspect Unshield file groups and real directories
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Install diagnostic build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake git curl python3 zlib1g-dev
+
+      - name: Download and mount the DRIV3R ISO read-only
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ISO="$RUNNER_TEMP/driv3r-rerelease.iso"
+          MOUNT="$RUNNER_TEMP/driv3r-iso"
+          DISC="$RUNNER_TEMP/driv3r-cabinet"
+
+          mkdir -p "$MOUNT" "$DISC"
+
+          curl --fail --location --retry 4 --retry-delay 3 \
+            --connect-timeout 30 \
+            --output "$ISO" \
+            "https://archive.org/download/driv3r-rerelease/DRIV3R%20-%20Re-release.iso"
+
+          test -s "$ISO"
+          ls -lh "$ISO"
+          sha256sum "$ISO"
+
+          sudo mount -o loop,ro "$ISO" "$MOUNT"
+
+          CAB="$(find "$MOUNT" -type f -iname 'data1.cab' -print -quit)"
+          if [ -z "$CAB" ]; then
+            echo "::error::Could not find data1.cab inside the mounted ISO."
+            find "$MOUNT" -maxdepth 3 -type f | head -n 100
+            exit 1
+          fi
+
+          CAB_DIR="$(dirname "$CAB")"
+          cp "$CAB" "$DISC/data1.cab"
+
+          if [ -f "$CAB_DIR/data1.hdr" ]; then
+            cp "$CAB_DIR/data1.hdr" "$DISC/data1.hdr"
+          fi
+
+          echo "Cabinet source path: $CAB"
+          echo "Cabinet files copied to temporary runner storage:"
+          ls -lh "$DISC"
+          echo "$DISC" > "$RUNNER_TEMP/driv3r-cabinet-dir"
+
+          # No installer executable is opened or run.
+
+      - name: Inspect the Swift installer source in this repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Repository revision:"
+          git rev-parse HEAD
+
+          echo "Searching the checked-out repository for DRIV3RInstallShield.swift:"
+          find "$GITHUB_WORKSPACE" -type f -name 'DRIV3RInstallShield.swift' \
+            -print -exec grep -n -E \
+              'unshield_file_name|unshield_file_directory|unshield_directory_name|safeRelativePath|seen.insert|duplicatePath' \
+              {} \; || true
+
+      - name: Build the exact pinned Unshield revision
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git clone https://github.com/twogood/unshield.git "$RUNNER_TEMP/unshield"
+          git -C "$RUNNER_TEMP/unshield" checkout \
+            6f14d7a7a8273ba0fffb21bfd4d0c3736c4eb9ce
+
+          echo "Unshield commit actually checked out:"
+          git -C "$RUNNER_TEMP/unshield" rev-parse HEAD
+
+          echo "Relevant public API declarations:"
+          grep -n -E \
+            'unshield_(open|close|file_count|file_name|file_is_valid|file_directory|directory_count|directory_name|file_size|file_group_find|file_group_name)' \
+            "$RUNNER_TEMP/unshield/lib/libunshield.h"
+
+          cmake -S "$RUNNER_TEMP/unshield" \
+            -B "$RUNNER_TEMP/unshield/build" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DUSE_OUR_OWN_MD5=ON \
+            -DBUILD_TESTING=OFF
+
+          cmake --build "$RUNNER_TEMP/unshield/build" \
+            --target unshield \
+            --parallel 2
+
+          BIN="$(find "$RUNNER_TEMP/unshield/build" \
+            -type f -name unshield -perm -111 -print -quit)"
+
+          if [ -z "$BIN" ]; then
+            echo "::error::Unshield executable was not produced."
+            find "$RUNNER_TEMP/unshield/build" -maxdepth 4 -type f -print
+            exit 1
+          fi
+
+          echo "$BIN" > "$RUNNER_TEMP/unshield-bin-path"
+          "$BIN" -V
+
+      - name: Add read-only record and directory diagnostics to Unshield listing
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          python3 - "$RUNNER_TEMP/unshield/src/unshield.c" <<'PY'
+          import pathlib
+          import re
+          import sys
+
+          path = pathlib.Path(sys.argv[1])
+          source = path.read_text(encoding="utf-8")
+
+          pattern = re.compile(
+              r'printf\(" %8" SIZE_FORMAT " %s%s\\n",\s*'
+              r'unshield_file_size\(unshield, i\),\s*'
+              r'dirname,\s*'
+              r'unshield_file_name\(unshield, i\)\);'
+          )
+
+          replacement = r'''
+          {
+              int actual_directory_id = unshield_file_directory(unshield, i);
+              const char *actual_directory =
+                  unshield_directory_name(unshield, actual_directory_id);
+              const char *actual_filename = unshield_file_name(unshield, i);
+
+              if (actual_directory == NULL)
+                  actual_directory = "(null)";
+              if (actual_filename == NULL)
+                  actual_filename = "(null)";
+
+              printf("record=%d group=%s directory_id=%d directory=%s "
+                     "filename=%s size=%zu swift_relative=%s%s%s\n",
+                     i,
+                     (prefix && prefix[0]) ? prefix : "(no-group)",
+                     actual_directory_id,
+                     actual_directory,
+                     actual_filename,
+                     unshield_file_size(unshield, i),
+                     actual_directory,
+                     (actual_directory[0] != '\0') ? "/" : "",
+                     actual_filename);
+          }
+          '''
+
+          updated, count = pattern.subn(lambda _match: replacement, source, count=1)
+          if count != 1:
+              raise SystemExit(
+                  "Could not find the expected Unshield file-list printf block; "
+                  "the pinned source layout differs, so no source was changed."
+              )
+
+          path.write_text(updated, encoding="utf-8")
+          print("Patched only the diagnostic listing output.")
+          PY
+
+          cmake --build "$RUNNER_TEMP/unshield/build" \
+            --target unshield \
+            --parallel 2
+
+      - name: Print the actual group, directory and Swift destination for _isUser.dll
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DISC="$(cat "$RUNNER_TEMP/driv3r-cabinet-dir")"
+          BIN="$(cat "$RUNNER_TEMP/unshield-bin-path")"
+          cd "$DISC"
+
+          echo "===== ALL _isUser.dll RECORDS ====="
+          "$BIN" -D 2 l data1.cab > "$RUNNER_TEMP/unshield-file-records.txt" 2>&1
+
+          if ! grep -i -- '_isUser\.dll' "$RUNNER_TEMP/unshield-file-records.txt"; then
+            echo "::error::No _isUser.dll records found in data1.cab."
+            exit 1
+          fi
+
+          echo
+          echo "===== INTERPRETATION ====="
+          echo "group= is the InstallShield file-group prefix selected by the Unshield CLI."
+          echo "directory_id and directory= are the actual directory metadata used by the Swift API calls."
+          echo "swift_relative= mirrors Swift's directory + filename path construction."
+          echo
+          echo "No setup.exe or other installer executable was run."
