@@ -10,10 +10,11 @@ jobs:
   inspect-installer:
     name: Inspect Unshield file groups and real directories
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 30
 
     steps:
       - name: Install diagnostic build tools
+        timeout-minutes: 5
         shell: bash
         run: |
           set -euo pipefail
@@ -21,63 +22,166 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential cmake git curl python3 zlib1g-dev
 
-      - name: Download and mount the DRIV3R ISO read-only
+      - name: Fetch data1.hdr from the ISO (range requests, fallback to full download)
+        timeout-minutes: 15
         shell: bash
         run: |
           set -euo pipefail
 
-          ISO="$RUNNER_TEMP/driv3r-rerelease.iso"
-          MOUNT="$RUNNER_TEMP/driv3r-iso"
+          URL="https://archive.org/download/driv3r-rerelease/DRIV3R%20-%20Re-release.iso"
           DISC="$RUNNER_TEMP/driv3r-cabinet"
+          mkdir -p "$DISC"
 
-          mkdir -p "$MOUNT" "$DISC"
+          cat > "$RUNNER_TEMP/fetch_hdr.py" <<'PY'
+          import pathlib
+          import struct
+          import sys
+          import urllib.request
 
-          curl --fail --location --retry 4 --retry-delay 3 \
-            --connect-timeout 30 \
-            --output "$ISO" \
-            "https://archive.org/download/driv3r-rerelease/DRIV3R%20-%20Re-release.iso"
+          URL = sys.argv[1]
+          OUT = pathlib.Path(sys.argv[2])
+          SECTOR = 2048
 
-          test -s "$ISO"
-          ls -lh "$ISO"
-          sha256sum "$ISO"
 
-          sudo mount -o loop,ro "$ISO" "$MOUNT"
+          def rng(start, length):
+              req = urllib.request.Request(
+                  URL,
+                  headers={
+                      "Range": "bytes=%d-%d" % (start, start + length - 1),
+                      "User-Agent": "Mozilla/5.0",
+                  },
+              )
+              with urllib.request.urlopen(req, timeout=60) as resp:
+                  if resp.status != 206:
+                      raise SystemExit(
+                          "Server did not honour Range request (HTTP %d)." % resp.status
+                      )
+                  data = resp.read()
+              if len(data) != length:
+                  raise SystemExit(
+                      "Short range read: wanted %d bytes, got %d." % (length, len(data))
+                  )
+              return data
 
-          CAB="$(find "$MOUNT" -type f -iname 'data1.cab' -print -quit)"
-          if [ -z "$CAB" ]; then
-            echo "::error::Could not find data1.cab inside the mounted ISO."
-            find "$MOUNT" -maxdepth 3 -type f | head -n 100
-            exit 1
+
+          def read_dir(extent, size):
+              data = rng(extent * SECTOR, size)
+              pos = 0
+              while pos < len(data):
+                  rec_len = data[pos]
+                  if rec_len == 0:
+                      pos = (pos // SECTOR + 1) * SECTOR
+                      continue
+                  rec = data[pos:pos + rec_len]
+                  pos += rec_len
+                  ext = struct.unpack("<I", rec[2:6])[0]
+                  sz = struct.unpack("<I", rec[10:14])[0]
+                  flags = rec[25]
+                  name_len = rec[32]
+                  raw = rec[33:33 + name_len]
+                  if raw in (b"\x00", b"\x01"):
+                      continue
+                  name = raw.decode("latin-1").split(";")[0].lower()
+                  yield name, ext, sz, bool(flags & 2)
+
+
+          pvd = rng(16 * SECTOR, SECTOR)
+          if pvd[0] != 1 or pvd[1:6] != b"CD001":
+              raise SystemExit("No ISO9660 primary volume descriptor at sector 16.")
+
+          root = pvd[156:190]
+          root_ext = struct.unpack("<I", root[2:6])[0]
+          root_size = struct.unpack("<I", root[10:14])[0]
+
+          found = {}
+          seen = set()
+          queue = [("", root_ext, root_size)]
+          while queue:
+              prefix, ext, size = queue.pop(0)
+              if ext in seen:
+                  continue
+              seen.add(ext)
+              for name, e, s, is_dir in read_dir(ext, size):
+                  if is_dir:
+                      if len(prefix.split("/")) < 6:
+                          queue.append((prefix + "/" + name, e, s))
+                  elif name in ("data1.hdr", "data1.cab"):
+                      found[name] = (prefix + "/" + name, e, s)
+                      print("Found %s at extent %d, %d bytes" % (prefix + "/" + name, e, s))
+
+          if "data1.hdr" not in found:
+              raise SystemExit("data1.hdr is not on the ISO; header may live inside data1.cab.")
+
+          _path, ext, size = found["data1.hdr"]
+          OUT.mkdir(parents=True, exist_ok=True)
+          chunk = 4 * 1024 * 1024
+          with open(OUT / "data1.hdr", "wb") as fh:
+              done = 0
+              while done < size:
+                  n = min(chunk, size - done)
+                  fh.write(rng(ext * SECTOR + done, n))
+                  done += n
+          print("Downloaded data1.hdr: %d bytes" % size)
+          PY
+
+          MODE=range
+          if timeout 300 python3 "$RUNNER_TEMP/fetch_hdr.py" "$URL" "$DISC"; then
+            # Unshield only needs the .cab name to exist for listing; contents are not read.
+            : > "$DISC/data1.cab"
+          else
+            echo "::warning::Range fetch failed; falling back to the full ISO download."
+            MODE=full
+
+            ISO="$RUNNER_TEMP/driv3r-rerelease.iso"
+            MOUNT="$RUNNER_TEMP/driv3r-iso"
+            mkdir -p "$MOUNT"
+
+            curl --fail --location --retry 4 --retry-delay 3 \
+              --connect-timeout 30 \
+              --speed-limit 100000 --speed-time 60 \
+              --max-time 720 \
+              --progress-bar \
+              --output "$ISO" "$URL"
+
+            test -s "$ISO"
+            ls -lh "$ISO"
+
+            sudo mount -o loop,ro "$ISO" "$MOUNT"
+            CAB="$(find "$MOUNT" -type f -iname 'data1.cab' -print -quit)"
+            if [ -z "$CAB" ]; then
+              echo "::error::Could not find data1.cab inside the mounted ISO."
+              find "$MOUNT" -maxdepth 3 -type f | head -n 100
+              exit 1
+            fi
+            CAB_DIR="$(dirname "$CAB")"
+            cp "$CAB" "$DISC/data1.cab"
+            if [ -f "$CAB_DIR/data1.hdr" ]; then
+              cp "$CAB_DIR/data1.hdr" "$DISC/data1.hdr"
+            fi
           fi
 
-          CAB_DIR="$(dirname "$CAB")"
-          cp "$CAB" "$DISC/data1.cab"
-
-          if [ -f "$CAB_DIR/data1.hdr" ]; then
-            cp "$CAB_DIR/data1.hdr" "$DISC/data1.hdr"
-          fi
-
-          echo "Cabinet source path: $CAB"
-          echo "Cabinet files copied to temporary runner storage:"
+          echo "Fetch mode: $MODE"
           ls -lh "$DISC"
           echo "$DISC" > "$RUNNER_TEMP/driv3r-cabinet-dir"
 
           # No installer executable is opened or run.
 
       - name: Inspect the Swift installer source in this repository
+        timeout-minutes: 2
         shell: bash
         run: |
           set -euo pipefail
           echo "Repository revision:"
-          git rev-parse HEAD
+          git rev-parse HEAD 2>/dev/null || echo "(repository not checked out in this job)"
 
-          echo "Searching the checked-out repository for DRIV3RInstallShield.swift:"
+          echo "Searching the workspace for DRIV3RInstallShield.swift:"
           find "$GITHUB_WORKSPACE" -type f -name 'DRIV3RInstallShield.swift' \
             -print -exec grep -n -E \
               'unshield_file_name|unshield_file_directory|unshield_directory_name|safeRelativePath|seen.insert|duplicatePath' \
               {} \; || true
 
       - name: Build the exact pinned Unshield revision
+        timeout-minutes: 10
         shell: bash
         run: |
           set -euo pipefail
@@ -114,9 +218,10 @@ jobs:
           fi
 
           echo "$BIN" > "$RUNNER_TEMP/unshield-bin-path"
-          "$BIN" -V
+          "$BIN" -V || true
 
       - name: Add read-only record and directory diagnostics to Unshield listing
+        timeout-minutes: 8
         shell: bash
         run: |
           set -euo pipefail
@@ -164,6 +269,10 @@ jobs:
 
           updated, count = pattern.subn(lambda _match: replacement, source, count=1)
           if count != 1:
+              print("Expected printf block not found. printf lines in unshield.c:")
+              for n, line in enumerate(source.splitlines(), 1):
+                  if "printf" in line and ("SIZE_FORMAT" in line or "dirname" in line):
+                      print("%d: %s" % (n, line))
               raise SystemExit(
                   "Could not find the expected Unshield file-list printf block; "
                   "the pinned source layout differs, so no source was changed."
@@ -178,6 +287,7 @@ jobs:
             --parallel 2
 
       - name: Print the actual group, directory and Swift destination for _isUser.dll
+        timeout-minutes: 3
         shell: bash
         run: |
           set -euo pipefail
@@ -186,11 +296,19 @@ jobs:
           BIN="$(cat "$RUNNER_TEMP/unshield-bin-path")"
           cd "$DISC"
 
+          OUT="$RUNNER_TEMP/unshield-file-records.txt"
           echo "===== ALL _isUser.dll RECORDS ====="
-          "$BIN" -D 2 l data1.cab > "$RUNNER_TEMP/unshield-file-records.txt" 2>&1
+          if ! timeout 120 "$BIN" -D 2 l data1.cab > "$OUT" 2>&1; then
+            echo "::error::unshield listing failed or timed out. Last output:"
+            tail -n 60 "$OUT"
+            exit 1
+          fi
 
-          if ! grep -i -- '_isUser\.dll' "$RUNNER_TEMP/unshield-file-records.txt"; then
-            echo "::error::No _isUser.dll records found in data1.cab."
+          echo "Total lines of listing output: $(wc -l < "$OUT")"
+
+          if ! grep -i -- '_isUser\.dll' "$OUT"; then
+            echo "::error::No _isUser.dll records found in data1.cab. Listing head:"
+            head -n 40 "$OUT"
             exit 1
           fi
 
