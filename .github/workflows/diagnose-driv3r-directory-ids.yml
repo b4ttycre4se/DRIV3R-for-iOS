@@ -19,6 +19,32 @@ jobs:
         with:
           fetch-depth: 1
 
+      - name: Read the code that calls the installer
+        timeout-minutes: 2
+        shell: bash
+        run: |
+          set -uo pipefail
+          cd "$GITHUB_WORKSPACE"
+
+          echo "===== references to the installer code (outside DRIV3RInstallShield.swift) ====="
+          grep -rn --include='*.swift' --include='*.yml' --include='*.patch' --include='*.py' \
+            -E 'DRIV3RInstallShield|DRIV3RDiscCheck|extractCabinetFiles|noGameExecutable|DRIV3RInstallError' . \
+            | grep -v '^./assets/DRIV3RInstallShield.swift' | cut -c1-220 | head -n 80
+
+          echo
+          echo "===== context of each DRIV3RInstallShield.install call ====="
+          grep -rn -B8 -A30 --include='*.swift' 'DRIV3RInstallShield\.install' . \
+            | grep -v '^./assets/DRIV3RInstallShield.swift' | cut -c1-220 | head -n 160
+
+          echo
+          echo "===== file(s) defining DRIV3RDiscCheck ====="
+          FILES="$(grep -rl --include='*.swift' -E '(enum|struct|class|final class) DRIV3RDiscCheck' . | head -n 3)"
+          echo "${FILES:-NONE FOUND}"
+          for f in $FILES; do
+            echo "----- $f (first 260 lines) -----"
+            nl -ba "$f" | sed -n '1,260p' | cut -c1-220
+          done
+
       - name: Install diagnostic build tools
         timeout-minutes: 5
         shell: bash
@@ -501,6 +527,22 @@ jobs:
               nm = recs[i][2].lower()
               if recs[i][0] and (nm.endswith(".exe") or nm.startswith("driv3r")):
                   print("  " + tag(i) + " dir=[" + recs[i][1] + "] name=" + recs[i][2] + " size=" + recs[i][3])
+
+          print()
+          print("===== uncompressed size totals (valid records) =====")
+          all_total = 0
+          payload_total = 0
+          for gn, f, l in grps:
+              t = sum(int(recs[i][3]) for i in range(f, l + 1) if i in recs and recs[i][0])
+              all_total += t
+              if not gn.startswith("<"):
+                  payload_total += t
+              if t >= 1000000:
+                  print("  %s: %d bytes (%.2f GiB)" % (gn, t, t / 2**30))
+          biggest = max((int(recs[i][3]) for i in recs if recs[i][0]), default=0)
+          print("  PAYLOAD (group names not starting with '<'): %d bytes (%.2f GiB)" % (payload_total, payload_total / 2**30))
+          print("  ALL valid records: %d bytes (%.2f GiB)" % (all_total, all_total / 2**30))
+          print("  largest single valid record: %d bytes" % biggest)
 
           print()
           print("===== valid root-level records (empty directory) =====")
