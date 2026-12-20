@@ -328,7 +328,25 @@ jobs:
           cd "$DISC"
 
           echo "===== REAL DIRECTORY METADATA (same API calls as Swift) ====="
-          timeout 120 "$DUMP" data1.cab 2>&1 | tee "$RUNNER_TEMP/dump-output.txt" | head -n 150
+          timeout 120 "$DUMP" data1.cab \
+            > "$RUNNER_TEMP/dump-stdout.txt" 2> "$RUNNER_TEMP/dump-stderr.txt"
+
+          echo "--- dumper results (stdout only; first 60 lines) ---"
+          head -n 60 "$RUNNER_TEMP/dump-stdout.txt"
+          echo "--- dumper results (last 3 lines) ---"
+          tail -n 3 "$RUNNER_TEMP/dump-stdout.txt"
+
+          echo
+          echo "===== GROUP NAME / FILE INDEX RANGE TABLE ====="
+          echo "(assumes the library log order equals the 'unshield g' order; format: n|name|first last)"
+          grep -o 'first file = [0-9]*, last file = [0-9]*' "$RUNNER_TEMP/dump-stderr.txt" \
+            | sed -E 's/first file = ([0-9]+), last file = ([0-9]+)/\1 \2/' \
+            > "$RUNNER_TEMP/group-ranges.txt"
+          timeout 60 "$BIN" g data1.cab 2>/dev/null \
+            | grep -v -E '^Cabinet:|file groups$' \
+            > "$RUNNER_TEMP/group-names.txt" || true
+          echo "names: $(wc -l < "$RUNNER_TEMP/group-names.txt") ranges: $(wc -l < "$RUNNER_TEMP/group-ranges.txt")"
+          paste -d '|' "$RUNNER_TEMP/group-names.txt" "$RUNNER_TEMP/group-ranges.txt" | nl -ba -v0 -s'|'
 
           echo
           echo "===== FILE GROUPS (unshield g) ====="
