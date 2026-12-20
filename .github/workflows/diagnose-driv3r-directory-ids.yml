@@ -204,9 +204,7 @@ jobs:
             -DUSE_OUR_OWN_MD5=ON \
             -DBUILD_TESTING=OFF
 
-          cmake --build "$RUNNER_TEMP/unshield/build" \
-            --target unshield \
-            --parallel 2
+          cmake --build "$RUNNER_TEMP/unshield/build" --parallel 2
 
           BIN="$(find "$RUNNER_TEMP/unshield/build" \
             -type f -name unshield -perm -111 -print -quit)"
@@ -220,73 +218,105 @@ jobs:
           echo "$BIN" > "$RUNNER_TEMP/unshield-bin-path"
           "$BIN" -V || true
 
-      - name: Add read-only record and directory diagnostics to Unshield listing
-        timeout-minutes: 8
+      - name: Build a record dumper against libunshield (same API calls as the Swift code)
+        timeout-minutes: 5
         shell: bash
         run: |
           set -euo pipefail
 
-          python3 - "$RUNNER_TEMP/unshield/src/unshield.c" <<'PY'
-          import pathlib
-          import re
-          import sys
+          U="$RUNNER_TEMP/unshield"
 
-          path = pathlib.Path(sys.argv[1])
-          source = path.read_text(encoding="utf-8")
+          cat > "$RUNNER_TEMP/dump_records.c" <<'CSRC'
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <strings.h>
+          #include <libunshield.h>
 
-          pattern = re.compile(
-              r'printf\(" %8" SIZE_FORMAT " %s%s\\n",\s*'
-              r'unshield_file_size\(unshield, i\),\s*'
-              r'dirname,\s*'
-              r'unshield_file_name\(unshield, i\)\);'
-          )
-
-          replacement = r'''
+          int main(int argc, char **argv)
           {
-              int actual_directory_id = unshield_file_directory(unshield, i);
-              const char *actual_directory =
-                  unshield_directory_name(unshield, actual_directory_id);
-              const char *actual_filename = unshield_file_name(unshield, i);
+              if (argc < 2) {
+                  fprintf(stderr, "usage: dump_records data1.cab\n");
+                  return 2;
+              }
 
-              if (actual_directory == NULL)
-                  actual_directory = "(null)";
-              if (actual_filename == NULL)
-                  actual_filename = "(null)";
+              Unshield *u = unshield_open(argv[1]);
+              if (!u) {
+                  fprintf(stderr, "unshield_open failed\n");
+                  return 1;
+              }
 
-              printf("record=%d group=%s directory_id=%d directory=%s "
-                     "filename=%s size=%zu swift_relative=%s%s%s\n",
-                     i,
-                     (prefix && prefix[0]) ? prefix : "(no-group)",
-                     actual_directory_id,
-                     actual_directory,
-                     actual_filename,
-                     unshield_file_size(unshield, i),
-                     actual_directory,
-                     (actual_directory[0] != '\0') ? "/" : "",
-                     actual_filename);
+              int n = unshield_file_count(u);
+              printf("file_count=%d directory_count=%d\n", n, unshield_directory_count(u));
+
+              char **paths = calloc((size_t)n, sizeof(char *));
+              if (!paths)
+                  return 1;
+
+              printf("\n===== _isUser.dll RECORDS =====\n");
+              for (int i = 0; i < n; i++) {
+                  const char *name = unshield_file_name(u, i);
+                  int d = unshield_file_directory(u, i);
+                  const char *dn = (d >= 0) ? unshield_directory_name(u, d) : NULL;
+
+                  size_t len = strlen(dn ? dn : "") + strlen(name ? name : "") + 2;
+                  paths[i] = malloc(len);
+                  snprintf(paths[i], len, "%s/%s", dn ? dn : "", name ? name : "");
+                  for (char *c = paths[i]; *c; c++) {
+                      if (*c >= 'A' && *c <= 'Z')
+                          *c = (char)(*c + 32);
+                  }
+
+                  if (name && strcasecmp(name, "_isUser.dll") == 0) {
+                      printf("record=%d valid=%d directory_id=%d directory=[%s] filename=[%s] size=%zu swift_relative=[%s]\n",
+                             i, unshield_file_is_valid(u, i), d, dn ? dn : "(null)",
+                             name, unshield_file_size(u, i), paths[i]);
+                  }
+              }
+
+              printf("\n===== ALL DUPLICATE directory+filename PATHS (case-folded) =====\n");
+              int dup_groups = 0;
+              char *done = calloc((size_t)n, 1);
+              for (int i = 0; i < n; i++) {
+                  if (done[i])
+                      continue;
+                  int count = 1;
+                  for (int j = i + 1; j < n; j++) {
+                      if (!done[j] && strcmp(paths[i], paths[j]) == 0) {
+                          if (count == 1)
+                              printf("DUP %s: records %d", paths[i], i);
+                          printf(",%d", j);
+                          done[j] = 1;
+                          count++;
+                      }
+                  }
+                  if (count > 1) {
+                      printf(" (x%d)\n", count);
+                      dup_groups++;
+                  }
+              }
+              printf("duplicate path groups: %d (of %d records)\n", dup_groups, n);
+
+              unshield_close(u);
+              return 0;
           }
-          '''
+          CSRC
 
-          updated, count = pattern.subn(lambda _match: replacement, source, count=1)
-          if count != 1:
-              print("Expected printf block not found. printf lines in unshield.c:")
-              for n, line in enumerate(source.splitlines(), 1):
-                  if "printf" in line and ("SIZE_FORMAT" in line or "dirname" in line):
-                      print("%d: %s" % (n, line))
-              raise SystemExit(
-                  "Could not find the expected Unshield file-list printf block; "
-                  "the pinned source layout differs, so no source was changed."
-              )
+          LIB="$(find "$U/build" -type f \( -name 'libunshield.a' -o -name 'libunshield.so*' \) -print -quit)"
+          if [ -z "$LIB" ]; then
+            echo "::error::libunshield was not built."
+            find "$U/build" -maxdepth 4 -type f -name '*unshield*' -print
+            exit 1
+          fi
+          echo "Using library: $LIB"
 
-          path.write_text(updated, encoding="utf-8")
-          print("Patched only the diagnostic listing output.")
-          PY
+          gcc -O1 -o "$RUNNER_TEMP/dump_records" "$RUNNER_TEMP/dump_records.c" \
+            -I"$U/lib" -I"$U/build/lib" \
+            "$LIB" -lz -Wl,-rpath,"$(dirname "$LIB")"
 
-          cmake --build "$RUNNER_TEMP/unshield/build" \
-            --target unshield \
-            --parallel 2
+          echo "$RUNNER_TEMP/dump_records" > "$RUNNER_TEMP/dump-bin-path"
 
-      - name: Print the actual group, directory and Swift destination for _isUser.dll
+      - name: Print real directory metadata and file-group listing for _isUser.dll
         timeout-minutes: 3
         shell: bash
         run: |
@@ -294,28 +324,23 @@ jobs:
 
           DISC="$(cat "$RUNNER_TEMP/driv3r-cabinet-dir")"
           BIN="$(cat "$RUNNER_TEMP/unshield-bin-path")"
+          DUMP="$(cat "$RUNNER_TEMP/dump-bin-path")"
           cd "$DISC"
 
-          OUT="$RUNNER_TEMP/unshield-file-records.txt"
-          echo "===== ALL _isUser.dll RECORDS ====="
-          if ! timeout 120 "$BIN" -D 2 l data1.cab > "$OUT" 2>&1; then
-            echo "::error::unshield listing failed or timed out. Last output:"
-            tail -n 60 "$OUT"
-            exit 1
-          fi
+          echo "===== REAL DIRECTORY METADATA (same API calls as Swift) ====="
+          timeout 120 "$DUMP" data1.cab 2>&1 | tee "$RUNNER_TEMP/dump-output.txt" | head -n 150
 
-          echo "Total lines of listing output: $(wc -l < "$OUT")"
+          echo
+          echo "===== FILE GROUPS (unshield g) ====="
+          timeout 60 "$BIN" g data1.cab 2>&1 | head -n 80 || true
 
-          if ! grep -i -- '_isUser\.dll' "$OUT"; then
-            echo "::error::No _isUser.dll records found in data1.cab. Listing head:"
-            head -n 40 "$OUT"
-            exit 1
-          fi
+          echo
+          echo "===== CLI LISTING, _isUser.dll ONLY (group prefix shown by CLI) ====="
+          timeout 120 "$BIN" l data1.cab 2>&1 | grep -i -- '_isUser\.dll' || true
 
           echo
           echo "===== INTERPRETATION ====="
-          echo "group= is the InstallShield file-group prefix selected by the Unshield CLI."
-          echo "directory_id and directory= are the actual directory metadata used by the Swift API calls."
+          echo "directory_id/directory= are the real directory metadata used by the Swift API calls."
           echo "swift_relative= mirrors Swift's directory + filename path construction."
-          echo
+          echo "CLI listing prefixes are file-group names, not necessarily directories."
           echo "No setup.exe or other installer executable was run."
