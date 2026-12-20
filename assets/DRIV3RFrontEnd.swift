@@ -4,10 +4,27 @@
 // library, and starts it through the same launch path as Play. BCD's own screen stays reachable by pressing and
 // holding the title for two seconds (test builds only: JIT setup and error details live there).
 // Stage 3a (v59) adds a disc-image option that only READS the disc's top level and reports what it found.
+// v117 adds "Add Definitive Edition files": merges the mod's "Definitive Edition" folder over drive_c/DRIV3R.
 
 /// Remembers that the game already started once in this run, so that leaving the game does not start it again.
 enum DRIV3RRun {
     static var autoStarted = false
+}
+
+enum DRIV3RMergeError: LocalizedError {
+    case noGame
+    case notTheMod
+    case conflict(String)
+    case nothingCopied
+
+    var errorDescription: String? {
+        switch self {
+        case .noGame: return "The DRIV3R folder was not found. Install the game from the disc first."
+        case .notTheMod: return "That folder does not hold the Definitive Edition files (Driv3r Definitive Edition.exe was not found). Choose the folder you unpacked from the download."
+        case .conflict(let name): return "The game has a folder with the same name as the file " + name + "."
+        case .nothingCopied: return "That folder has no files to add."
+        }
+    }
 }
 
 enum DRIV3RFinder {
@@ -45,6 +62,81 @@ enum DRIV3RFinder {
         }
         try files.copyItem(at: source, to: target)
         return target
+    }
+
+    /// True for the Definitive Edition's own program name (compared without regard to upper or lower case).
+    private static func isModProgram(_ fileName: String) -> Bool {
+        let name = fileName.lowercased()
+        return name.hasPrefix("driv3r") && name.hasSuffix(".exe") && name.contains("definitive")
+    }
+
+    private static func subfolders(of folder: URL) -> [URL] {
+        let items = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.isDirectoryKey],
+                                                                  options: [.skipsHiddenFiles])) ?? []
+        return items.filter { (try? $0.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false }
+    }
+
+    private static func holdsModProgram(_ folder: URL) -> Bool {
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: folder.path)) ?? []
+        for name in names where isModProgram(name) { return true }
+        return false
+    }
+
+    /// The folder that holds the mod's files: the chosen folder itself, or a folder inside it (up to two levels down)
+    /// that contains Driv3r Definitive Edition.exe. A folder named "Definitive Edition" is tried first, so the mod's
+    /// optional add-on folders are never used. Returns nil when no such folder exists.
+    static func locateMod(in picked: URL) -> URL? {
+        var candidates: [URL] = [picked]
+        let children = subfolders(of: picked)
+        candidates += children.filter { $0.lastPathComponent.lowercased() == "definitive edition" }
+        candidates += children
+        for child in children { candidates += subfolders(of: child) }
+        for candidate in candidates where holdsModProgram(candidate) { return candidate }
+        return nil
+    }
+
+    /// Lays the Definitive Edition's files over the installed game (drive_c/DRIV3R). Files with the same name are
+    /// replaced (names are compared without regard to upper or lower case); nothing else is deleted. Runs off the main thread.
+    static func mergeFolder(from picked: URL, into drive: URL) throws -> URL {
+        let files = FileManager.default
+        let game = drive.appendingPathComponent("DRIV3R", isDirectory: true)
+        var gameIsFolder: ObjCBool = false
+        guard files.fileExists(atPath: game.path, isDirectory: &gameIsFolder), gameIsFolder.boolValue else {
+            throw DRIV3RMergeError.noGame
+        }
+        guard let source = locateMod(in: picked) else { throw DRIV3RMergeError.notTheMod }
+        var copied = 0
+        try mergeContents(of: source, into: game, copied: &copied)
+        guard copied > 0 else { throw DRIV3RMergeError.nothingCopied }
+        return game
+    }
+
+    private static func mergeContents(of source: URL, into target: URL, copied: inout Int) throws {
+        let files = FileManager.default
+        var existing: [String: String] = [:]
+        for name in (try? files.contentsOfDirectory(atPath: target.path)) ?? [] {
+            existing[name.lowercased()] = name
+        }
+        let items = try files.contentsOfDirectory(at: source, includingPropertiesForKeys: [.isDirectoryKey],
+                                                  options: [.skipsHiddenFiles])
+        for item in items {
+            let name = item.lastPathComponent
+            guard !name.isEmpty, name != ".", name != "..", !name.contains("/") else { continue }
+            let isFolder = (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            let destination = target.appendingPathComponent(existing[name.lowercased()] ?? name, isDirectory: isFolder)
+            if isFolder {
+                try files.createDirectory(at: destination, withIntermediateDirectories: true)
+                try mergeContents(of: item, into: destination, copied: &copied)
+            } else {
+                var destinationIsFolder: ObjCBool = false
+                if files.fileExists(atPath: destination.path, isDirectory: &destinationIsFolder) {
+                    if destinationIsFolder.boolValue { throw DRIV3RMergeError.conflict(name) }
+                    try files.removeItem(at: destination)
+                }
+                try files.copyItem(at: item, to: destination)
+                copied += 1
+            }
+        }
     }
 }
 
@@ -262,7 +354,7 @@ enum DRIV3RDiscCheck {
     }
 }
 
-enum DRIV3RPhase { case looking, missing, copying, reading, installing, ready }
+enum DRIV3RPhase { case looking, missing, copying, reading, installing, merging, ready }
 
 @MainActor struct DRIV3RFrontEnd<Fallback: View>: View {
     let play: (LibraryEntry) -> Void
@@ -274,6 +366,7 @@ enum DRIV3RPhase { case looking, missing, copying, reading, installing, ready }
     @State private var technical = false
     @State private var picking = false
     @State private var pickingDisc = false
+    @State private var pickingMod = false
     @State private var discNote = ""
     @State private var discOK = false
     @State private var discURL: URL?
@@ -339,6 +432,11 @@ enum DRIV3RPhase { case looking, missing, copying, reading, installing, ready }
             Text("Installing DRIV3R from the disc. This can take several minutes. Keep the app open.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.white.opacity(0.7))
+        case .merging:
+            ProgressView().tint(.white)
+            Text("Adding the Definitive Edition files. This can take several minutes. Keep the app open.")
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.white.opacity(0.7))
         case .missing:
             Text("Add your game files to begin.")
                 .foregroundStyle(.white.opacity(0.85))
@@ -353,9 +451,11 @@ enum DRIV3RPhase { case looking, missing, copying, reading, installing, ready }
                 Button("Install game from disc") { installDisc() }
                     .buttonStyle(.borderedProminent).tint(.red)
             }
-            Button("Choose game folder") { pickingDisc = false; picking = true }
+            Button("Add Definitive Edition files") { pickingDisc = false; pickingMod = true; picking = true }
+                .buttonStyle(.borderedProminent).tint(.red)
+            Button("Choose game folder") { pickingDisc = false; pickingMod = false; picking = true }
                 .buttonStyle(.bordered).tint(.white)
-            Button("Choose disc image (ISO)") { pickingDisc = true; picking = true }
+            Button("Choose disc image (ISO)") { pickingDisc = true; pickingMod = false; picking = true }
                 .foregroundStyle(.white.opacity(0.85))
             Button("Check again") { Task { await look(autoStart: false) } }
                 .foregroundStyle(.white.opacity(0.7))
@@ -421,11 +521,11 @@ enum DRIV3RPhase { case looking, missing, copying, reading, installing, ready }
             if scoped { source.stopAccessingSecurityScopedResource() }
             switch outcome {
             case .success:
-                discNote = "Installation complete. Starting DRIV3R."
+                discNote = "Game files installed."
                 discOK = false
                 await look(autoStart: true)
                 if program == nil {
-                    note = "The game files were extracted, but the DRIV3R program could not be registered."
+                    discNote = "Game files installed. Next, add the Definitive Edition files."
                     phase = .missing
                 }
             case .failure(let error):
@@ -465,10 +565,44 @@ enum DRIV3RPhase { case looking, missing, copying, reading, installing, ready }
         }
     }
 
+    /// Merges the unpacked Definitive Edition download over the installed game, then looks for the program again.
+    @MainActor private func receiveMod(_ result: Result<[URL], Error>) {
+        switch result {
+        case .failure(let error):
+            note = error.localizedDescription
+        case .success(let urls):
+            guard let source = urls.first else { return }
+            let scoped = source.startAccessingSecurityScopedResource()
+            let drive = LibraryModel.drive
+            note = ""
+            discNote = ""
+            phase = .merging
+            Task {
+                let outcome: Result<URL, Error> = await Task.detached(priority: .userInitiated) {
+                    Result { try DRIV3RFinder.mergeFolder(from: source, into: drive) }
+                }.value
+                if scoped { source.stopAccessingSecurityScopedResource() }
+                switch outcome {
+                case .success:
+                    await look(autoStart: true)
+                    if program == nil { note = "The Definitive Edition files were added, but its program was not found." }
+                case .failure(let error):
+                    note = "The Definitive Edition files could not be added: " + error.localizedDescription
+                    phase = .missing
+                }
+            }
+        }
+    }
+
     @MainActor private func receive(_ result: Result<[URL], Error>) {
         if pickingDisc {
             pickingDisc = false
             receiveDisc(result)
+            return
+        }
+        if pickingMod {
+            pickingMod = false
+            receiveMod(result)
             return
         }
         switch result {
