@@ -13,6 +13,7 @@ enum DRIV3RInstallError: LocalizedError {
     case extractionFailed(String)
     case noGameExecutable
     case noPayload
+    case cannotPlace(String)
     case destinationExists
 
     var errorDescription: String? {
@@ -26,6 +27,7 @@ enum DRIV3RInstallError: LocalizedError {
         case .extractionFailed(let name): return "A game file could not be extracted: " + name
         case .noGameExecutable: return "The installer did not contain the DRIV3R game executable."
         case .noPayload: return "The installer did not contain any game data."
+        case .cannotPlace(let detail): return "The game files could not be placed in the game drive. " + detail
         case .destinationExists: return "A DRIV3R installation folder already exists. Move or rename it before installing again."
         }
     }
@@ -194,13 +196,23 @@ enum DRIV3RInstallShield {
             throw DRIV3RInstallError.unsafePath(gameRoot.path)
         }
 
+        // drive_c does not exist until a Wine prefix has been created, so make sure it is there before moving.
+        try fm.createDirectory(at: drive, withIntermediateDirectories: true)
+
         var destination = drive.appendingPathComponent("DRIV3R", isDirectory: true)
         var suffix = 2
         while fm.fileExists(atPath: destination.path) {
             destination = drive.appendingPathComponent("DRIV3R \(suffix)", isDirectory: true)
             suffix += 1
         }
-        try fm.moveItem(at: gameRoot, to: destination)
+        do {
+            try fm.moveItem(at: gameRoot, to: destination)
+        } catch {
+            let sourceThere = fm.fileExists(atPath: gameRoot.path)
+            let driveThere = fm.fileExists(atPath: drive.path)
+            throw DRIV3RInstallError.cannotPlace("(extracted folder exists: \(sourceThere), game drive exists: \(driveThere)) "
+                                                 + error.localizedDescription)
+        }
         if let executable = gameExecutable {
             return destination.appendingPathComponent(executable.lastPathComponent)
         }
