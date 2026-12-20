@@ -1,0 +1,38 @@
+name: Read DRIV3R front-end (read-only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  read:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Repository overview and search
+        run: |
+          echo "Revision: $(git rev-parse HEAD)"
+          echo
+          echo "== assets/ =="
+          ls -la assets || true
+          echo
+          echo "== patches/ =="
+          ls -la patches || true
+          echo
+          echo "== Line counts =="
+          wc -l assets/*.swift || true
+          echo
+          echo "== Lines mentioning http, URLSession or download in assets/*.swift =="
+          grep -n -i "https\?://\|URLSession\|download" assets/*.swift | head -n 60 || true
+          echo
+          echo "== Lines mentioning definitive in assets/*.swift =="
+          grep -n -i "definitive" assets/*.swift | head -n 60 || true
+
+      - name: Front-end lines 255 to 754
+        run: |
+          awk 'NR>=255 && NR<=754 { printf "%5d  %s\n", NR, $0 }' assets/DRIV3RFrontEnd.swift
