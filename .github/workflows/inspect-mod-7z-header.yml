@@ -1,0 +1,149 @@
+name: Inspect mod 7z header (read-only)
+
+# Reads only the first 32 bytes and the last ~48 MB of the mod archive (range requests) and lists the
+# archive from those pieces. The 2.7 GB file is never downloaded. No checkout, no secrets, no changes.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      START_URL: https://www.moddb.com/downloads/start/284307
+      APP_UA: Madeira/1 CFNetwork/1568 Darwin/24.0
+    steps:
+      - name: Step 1, get a fresh signed link
+        shell: bash
+        run: |
+          set -e
+          curl -sS -m 30 -A "$APP_UA" -c /tmp/jar -b /tmp/jar -o /tmp/s.html "$START_URL"
+          python3 - <<'PY'
+          import re
+          from urllib.parse import urljoin
+          html = open("/tmp/s.html", encoding="utf-8", errors="replace").read()
+          links = [urljoin("https://www.moddb.com/downloads/start/284307", m.group(1))
+                   for m in re.finditer(r'''href\s*=\s*["']([^"']*/downloads/mirror/[^"']+)["']''', html, re.I)]
+          print("mirror links:", len(links))
+          open("/tmp/mirror.txt", "w").write(links[0] if links else "")
+          PY
+          mirror=$(cat /tmp/mirror.txt)
+          [ -n "$mirror" ] || { echo "no mirror link found"; exit 1; }
+          final=$(curl -sS -m 30 -A "$APP_UA" -c /tmp/jar -b /tmp/jar -o /dev/null -w '%{redirect_url}' "$mirror")
+          [ -n "$final" ] || { echo "the mirror link did not redirect"; exit 1; }
+          printf '%s' "$final" > /tmp/final.txt
+          echo "file host and path: $(printf '%s' "$final" | sed -E 's/\?.*//')"
+
+      - name: Step 2, fetch the first 32 bytes and the tail, build a sparse file
+        shell: bash
+        run: |
+          set -e
+          python3 - <<'PY'
+          import re, struct, subprocess
+          url = open("/tmp/final.txt").read().strip()
+          ua = "Madeira/1 CFNetwork/1568 Darwin/24.0"
+
+          def get(rng, out, dump):
+              subprocess.run(["curl", "-sS", "-m", "600", "-A", ua, "-r", rng, "-D", dump, "-o", out, url], check=True)
+
+          get("0-31", "/tmp/head.bin", "/tmp/h1.txt")
+          hdr = open("/tmp/h1.txt", errors="replace").read()
+          m = re.search(r"content-range:\s*bytes\s+0-31/(\d+)", hdr, re.I)
+          assert m, "no content-range in the answer:\n" + hdr[:500]
+          total = int(m.group(1))
+          head = open("/tmp/head.bin", "rb").read()
+          assert len(head) == 32 and head[:6] == b"7z\xbc\xaf\x27\x1c", "not a 7z start header: " + head.hex()
+          off, size, crc = struct.unpack("<QQI", head[12:32])
+          start = 32 + off
+          print("total size:", total)
+          print("start header: version", head[6], head[7], "next header offset", off, "size", size, "crc %08x" % crc)
+          print("next header starts at", start, "and ends at", start + size)
+          assert start + size <= total
+          tail_start = max(32, start - 48 * 1024 * 1024)
+          get("%d-%d" % (tail_start, total - 1), "/tmp/tail.bin", "/tmp/h2.txt")
+          tail = open("/tmp/tail.bin", "rb").read()
+          print("tail bytes fetched:", len(tail), "from offset", tail_start)
+          assert len(tail) == total - tail_start, "short tail"
+          with open("/tmp/mod.7z", "wb") as f:
+              f.truncate(total)
+              f.seek(0)
+              f.write(head)
+              f.seek(tail_start)
+              f.write(tail)
+          print("sparse file written")
+          PY
+          ls -ls /tmp/mod.7z
+
+      - name: Step 3, list the archive headers
+        shell: bash
+        run: |
+          set +e
+          (sudo apt-get update -qq && sudo apt-get install -y -qq 7zip) >/dev/null 2>&1
+          bin=$(command -v 7zz || command -v 7z)
+          if [ -z "$bin" ]; then
+            (sudo apt-get install -y -qq p7zip-full) >/dev/null 2>&1
+            bin=$(command -v 7z)
+          fi
+          echo "tool: $bin"
+          "$bin" l -slt /tmp/mod.7z > /tmp/list.txt 2> /tmp/list.err
+          echo "exit code: $?"
+          head -c 600 /tmp/list.err
+          echo
+          python3 - <<'PY'
+          import re
+          from collections import OrderedDict
+          txt = open("/tmp/list.txt", encoding="utf-8", errors="replace").read()
+          head, sep, body = txt.partition("\n----------\n")
+          print("--- archive summary ---")
+          for line in head.splitlines():
+              if re.match(r"(Path|Type|Physical Size|Headers Size|Method|Solid|Blocks|Characteristics) = ", line):
+                  print(line[:200])
+          entries = []
+          for blk in body.strip().split("\n\n"):
+              d = {}
+              for line in blk.splitlines():
+                  if " = " in line:
+                      k, v = line.split(" = ", 1)
+                      d[k] = v
+              if "Path" in d:
+                  entries.append(d)
+          files = [e for e in entries if e.get("Folder") != "+" and e.get("Attributes", "")[:1] != "D"]
+          def size(e):
+              try:
+                  return int(e.get("Size") or 0)
+              except ValueError:
+                  return 0
+          print("entries:", len(entries), "files:", len(files), "uncompressed bytes:", sum(size(e) for e in files))
+          methods = OrderedDict()
+          for e in files:
+              methods[e.get("Method", "?")] = methods.get(e.get("Method", "?"), 0) + 1
+          print("--- methods (files per method) ---")
+          for k, v in methods.items():
+              print(" ", v, k)
+          blocks = OrderedDict()
+          for e in files:
+              b = e.get("Block", "?")
+              blocks.setdefault(b, []).append(e)
+          print("--- blocks:", len(blocks), "(first 12 and the 5 largest; uncompressed bytes per block) ---")
+          rows = [(b, len(v), sum(size(x) for x in v)) for b, v in blocks.items()]
+          for r in rows[:12]:
+              print("  block", r[0], "files", r[1], "bytes", r[2])
+          print("  largest:", sorted(rows, key=lambda r: -r[2])[:5])
+          def parts(e):
+              return e["Path"].replace("\\", "/").lower().split("/")
+          need = [e for e in files if "definitive edition" in parts(e)[:-1]]
+          print("--- files under a folder named 'Definitive Edition' ---")
+          print("files:", len(need), "bytes:", sum(size(e) for e in need))
+          nb = sorted({e.get("Block", "?") for e in need}, key=lambda x: (len(x), x))
+          print("blocks touched:", len(nb), "first:", nb[:6], "last:", nb[-3:])
+          print("--- ten largest files ---")
+          for e in sorted(files, key=lambda e: -size(e))[:10]:
+              print(" ", size(e), "block", e.get("Block", "?"), e["Path"][:120])
+          print("--- first 25 paths in archive order ---")
+          for e in entries[:25]:
+              print(" ", e["Path"][:140])
+          PY
