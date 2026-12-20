@@ -2,6 +2,7 @@
 // DRIV3R InstallShield extraction bridge. The installer executable is never run.
 
 import Foundation
+import CryptoKit
 
 enum DRIV3RInstallError: LocalizedError {
     case cannotOpenCabinet
@@ -66,7 +67,30 @@ enum DRIV3RInstallShield {
         return parts.joined(separator: "/")
     }
 
-    static func install(from iso: URL, into drive: URL) throws -> URL {
+    /// Moves the files of `source` into `target`, merging folders (names compared without regard to case). A file
+    /// that already exists in `target` is kept (the mod's file wins).
+    static func moveMerge(from source: URL, into target: URL) throws {
+        let fm = FileManager.default
+        var existing: [String: String] = [:]
+        for name in (try? fm.contentsOfDirectory(atPath: target.path)) ?? [] { existing[name.lowercased()] = name }
+        let items = try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: [.isDirectoryKey], options: [])
+        for item in items {
+            let name = item.lastPathComponent
+            let isFolder = (try? item.resourceValues(forKeys: [.isDirectoryKey]))?.isDirectory ?? false
+            let destination = target.appendingPathComponent(existing[name.lowercased()] ?? name, isDirectory: isFolder)
+            if isFolder {
+                try fm.createDirectory(at: destination, withIntermediateDirectories: true)
+                try moveMerge(from: item, into: destination)
+            } else if !fm.fileExists(atPath: destination.path) {
+                try fm.moveItem(at: item, to: destination)
+            }
+        }
+    }
+
+    /// `modRoot` (mod-first install): files whose path already exists under that folder (compared without regard to
+    /// upper or lower case) are NOT extracted from the disc; the disc-only files are moved into `modRoot` and `modRoot`
+    /// is returned. With nil this is the original disc-first install (proven in build 1018/1019).
+    static func install(from iso: URL, into drive: URL, mergingInto modRoot: URL? = nil) throws -> URL {
         let fm = FileManager.default
         let workspace = drive.deletingLastPathComponent()
             .appendingPathComponent(".driv3r-install-" + UUID().uuidString, isDirectory: true)
@@ -108,6 +132,16 @@ enum DRIV3RInstallShield {
         }
         guard !payloadIndexes.isEmpty else { throw DRIV3RInstallError.noPayload }
 
+        var modPaths = Set<String>()
+        if let modRoot {
+            let base = modRoot.standardizedFileURL.path + "/"
+            if let walker = fm.enumerator(at: modRoot.standardizedFileURL, includingPropertiesForKeys: nil, options: []) {
+                while let item = walker.nextObject() as? URL {
+                    let path = item.standardizedFileURL.path
+                    if path.hasPrefix(base) { modPaths.insert(String(path.dropFirst(base.count)).lowercased()) }
+                }
+            }
+        }
         var seen = Set<String>()
         var total: UInt64 = 0
         var extractedCount = 0
@@ -135,6 +169,7 @@ enum DRIV3RInstallShield {
             guard seen.insert(folded).inserted else {
                 throw DRIV3RInstallError.duplicatePath(relative)
             }
+            if modPaths.contains(folded) { continue }   // the Definitive Edition already provides this file
 
             let size = UInt64(unshield_file_size(unshield, cIndex))
             guard size <= maximumFileSize else { throw DRIV3RInstallError.tooLarge }
@@ -172,7 +207,12 @@ enum DRIV3RInstallShield {
                 executableCandidates.append((score, target))
             }
         }
-        guard extractedCount > 0 else { throw DRIV3RInstallError.noPayload }
+        guard extractedCount > 0 || modRoot != nil else { throw DRIV3RInstallError.noPayload }
+
+        if let modRoot {
+            try moveMerge(from: extracted, into: modRoot)
+            return modRoot
+        }
 
         // The retail disc's cabinet does not contain the game program itself. If a driv3r*.exe was extracted it
         // is verified and its folder is the game folder (as before); otherwise the whole extracted game data
@@ -217,5 +257,230 @@ enum DRIV3RInstallShield {
             return destination.appendingPathComponent(executable.lastPathComponent)
         }
         return destination
+    }
+}
+
+// MARK: - Definitive Edition download, unpack and mod-first install (handoff v139; NOT compiled or run yet)
+
+enum DRIV3RModError: LocalizedError {
+    case noLink
+    case downloadFailed(String)
+    case wrongFile(String)
+    case notEnoughSpace(String)
+    case extractFailed(String)
+
+    var errorDescription: String? {
+        switch self {
+        case .noLink: return "The Definitive Edition download page did not give a download link."
+        case .downloadFailed(let detail): return "The Definitive Edition download failed. " + detail
+        case .wrongFile(let detail): return "The downloaded file is not the expected Definitive Edition archive. " + detail
+        case .notEnoughSpace(let detail): return "Not enough free storage. " + detail
+        case .extractFailed(let detail): return "The Definitive Edition files could not be unpacked. " + detail
+        }
+    }
+}
+
+/// Downloads the mod archive (one user-started download, honest app agent, resumable, fresh link when one expires),
+/// checks it, and unpacks only the "Definitive Edition" folder.
+enum DRIV3RMod {
+    static let startPage = "https://www.moddb.com/downloads/start/284307"
+    static let archiveSize: Int64 = 2_674_630_779
+    static let archiveMD5 = "a407dd6606165a7c8ae106cf1448624a"      // read from a screenshot (v118): verify against the page
+    static let unpackedSize: Int64 = 4_303_626_047                   // bytes under the prefix (7-Zip listing, v124)
+    static let prefix = "Driv3r Definitive Edition Mod/Definitive Edition/"
+    static let agent = "Madeira/1 CFNetwork/1568 Darwin/24.0"
+    private static let chunk: Int64 = 32 * 1024 * 1024
+    private static let session = URLSession(configuration: .default)
+
+    static func gb(_ bytes: Int64) -> String { ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file) }
+
+    static func freeBytes(at url: URL) -> Int64 {
+        let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage ?? Int64.max
+    }
+
+    private static func request(_ url: URL) -> URLRequest {
+        var r = URLRequest(url: url)
+        r.setValue(agent, forHTTPHeaderField: "User-Agent")
+        r.timeoutInterval = 60
+        return r
+    }
+
+    /// Reads the mirror link from the start page and follows it to the signed file address (valid about 15 minutes).
+    static func freshLink() async throws -> URL {
+        guard let start = URL(string: startPage) else { throw DRIV3RModError.noLink }
+        let (data, response) = try await session.data(for: request(start))
+        guard let http = response as? HTTPURLResponse, http.statusCode == 200 else {
+            throw DRIV3RModError.downloadFailed("The download page answered with an error.")
+        }
+        let html = String(decoding: data, as: UTF8.self)
+        guard let found = html.range(of: #"/downloads/mirror/[0-9]+/[0-9]+/[0-9a-f]+"#, options: .regularExpression),
+              let mirror = URL(string: "https://www.moddb.com" + String(html[found])) else { throw DRIV3RModError.noLink }
+        var probe = request(mirror)
+        probe.setValue("bytes=0-0", forHTTPHeaderField: "Range")
+        let (_, answer) = try await session.data(for: probe)
+        guard let reply = answer as? HTTPURLResponse, reply.statusCode == 206, let final = reply.url,
+              final.host != "www.moddb.com" else {
+            throw DRIV3RModError.downloadFailed("The download address could not be resolved.")
+        }
+        let range = reply.value(forHTTPHeaderField: "Content-Range") ?? ""
+        guard range.hasSuffix("/" + String(archiveSize)) else {
+            throw DRIV3RModError.wrongFile("The download is not the expected size.")
+        }
+        return final
+    }
+
+    private static func append(_ piece: URL, to part: URL, at offset: Int64) throws {
+        let input = try FileHandle(forReadingFrom: piece)
+        defer { try? input.close() }
+        let output = try FileHandle(forWritingTo: part)
+        defer { try? output.close() }
+        try output.truncate(atOffset: UInt64(offset))
+        try output.seek(toOffset: UInt64(offset))
+        while let data = try input.read(upToCount: 8 * 1024 * 1024), !data.isEmpty {
+            try output.write(contentsOf: data)
+        }
+    }
+
+    static func fileSize(_ url: URL) -> Int64 {
+        let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size]) as? NSNumber
+        return size?.int64Value ?? 0
+    }
+
+    /// Resumable: continues from the size of `part`. Gets a fresh link after any failure.
+    static func download(to part: URL, report: @Sendable (String) -> Void) async throws {
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: part.path) { _ = fm.createFile(atPath: part.path, contents: nil) }
+        var have = fileSize(part)
+        if have > archiveSize {
+            try fm.removeItem(at: part)
+            _ = fm.createFile(atPath: part.path, contents: nil)
+            have = 0
+        }
+        var link: URL?
+        var failures = 0
+        while have < archiveSize {
+            try Task.checkCancellation()
+            do {
+                if link == nil { link = try await freshLink() }
+                guard let address = link else { throw DRIV3RModError.noLink }
+                let end = min(have + chunk, archiveSize) - 1
+                var req = request(address)
+                req.setValue("bytes=\(have)-\(end)", forHTTPHeaderField: "Range")
+                req.timeoutInterval = 120
+                let (temporary, response) = try await session.download(for: req)
+                defer { try? fm.removeItem(at: temporary) }
+                guard let http = response as? HTTPURLResponse, http.statusCode == 206,
+                      fileSize(temporary) == end - have + 1 else {
+                    link = nil
+                    throw DRIV3RModError.downloadFailed("The server sent an unexpected answer.")
+                }
+                try append(temporary, to: part, at: have)
+                have = end + 1
+                failures = 0
+                report("Downloading the Definitive Edition: " + gb(have) + " of " + gb(archiveSize))
+            } catch {
+                if Task.isCancelled || error is CancellationError { throw CancellationError() }
+                failures += 1
+                link = nil
+                if failures >= 6 {
+                    if let known = error as? DRIV3RModError { throw known }
+                    throw DRIV3RModError.downloadFailed(error.localizedDescription)
+                }
+                try await Task.sleep(nanoseconds: UInt64(failures) * 2_000_000_000)
+            }
+        }
+    }
+
+    static func md5Hex(of url: URL) throws -> String {
+        let handle = try FileHandle(forReadingFrom: url)
+        defer { try? handle.close() }
+        var hasher = Insecure.MD5()
+        while let data = try handle.read(upToCount: 4 * 1024 * 1024), !data.isEmpty { hasher.update(data: data) }
+        return hasher.finalize().map { String(format: "%02x", $0) }.joined()
+    }
+
+    private final class Ticker {
+        let report: @Sendable (String) -> Void
+        var last = Date.distantPast
+        init(_ report: @escaping @Sendable (String) -> Void) { self.report = report }
+        func tick(_ files: Int64, _ bytes: Int64) {
+            let now = Date()
+            guard now.timeIntervalSince(last) >= 1 else { return }
+            last = now
+            report("Unpacking the Definitive Edition: " + DRIV3RMod.gb(bytes) + " of " + DRIV3RMod.gb(DRIV3RMod.unpackedSize))
+        }
+    }
+
+    /// Unpacks only the "Definitive Edition" folder of the archive into `destination` (streams; never loads a block).
+    static func unpack(_ archive: URL, to destination: URL, report: @escaping @Sendable (String) -> Void) throws {
+        let ticker = Ticker(report)
+        var result = d3r7z_result()
+        let code = d3r7z_extract(archive.path, prefix, destination.path, { context, files, bytes, _ in
+            guard let context else { return 0 }
+            Unmanaged<Ticker>.fromOpaque(context).takeUnretainedValue().tick(files, bytes)
+            return Task.isCancelled ? 1 : 0
+        }, Unmanaged.passUnretained(ticker).toOpaque(), &result)
+        if code == 2 { throw CancellationError() }
+        if code != 0 {
+            let message = withUnsafeBytes(of: &result.error) { raw in
+                String(cString: raw.bindMemory(to: CChar.self).baseAddress!)
+            }
+            throw DRIV3RModError.extractFailed(message)
+        }
+    }
+}
+
+/// The whole install: download and unpack the Definitive Edition first, then add only the disc files it does not have.
+enum DRIV3RModFirst {
+    static func install(from iso: URL, into drive: URL, report: @escaping @Sendable (String) -> Void) async throws -> URL {
+        let fm = FileManager.default
+        let game = drive.appendingPathComponent("DRIV3R", isDirectory: true)
+        guard !fm.fileExists(atPath: game.path) else { throw DRIV3RInstallError.destinationExists }
+
+        let parent = drive.deletingLastPathComponent()
+        let downloads = parent.appendingPathComponent(".driv3r-mod", isDirectory: true)
+        let part = downloads.appendingPathComponent("mod.7z.part")
+        let work = parent.appendingPathComponent(".driv3r-install-" + UUID().uuidString, isDirectory: true)
+        let staged = work.appendingPathComponent("game", isDirectory: true)
+        try fm.createDirectory(at: downloads, withIntermediateDirectories: true)
+        try fm.createDirectory(at: staged, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: work) }
+
+        let alreadyThere = min(DRIV3RMod.fileSize(part), DRIV3RMod.archiveSize)
+        let need = (DRIV3RMod.archiveSize - alreadyThere) + DRIV3RMod.unpackedSize + 500 * 1024 * 1024
+        let free = DRIV3RMod.freeBytes(at: parent)
+        guard free >= need else {
+            throw DRIV3RModError.notEnoughSpace("The download and unpacking need about " + DRIV3RMod.gb(need) + " free; " + DRIV3RMod.gb(free) + " is free.")
+        }
+
+        try await DRIV3RMod.download(to: part, report: report)
+        guard DRIV3RMod.fileSize(part) == DRIV3RMod.archiveSize else {
+            throw DRIV3RModError.wrongFile("The size does not match.")
+        }
+        report("Checking the download")
+        guard try DRIV3RMod.md5Hex(of: part) == DRIV3RMod.archiveMD5 else {
+            try? fm.removeItem(at: part)
+            throw DRIV3RModError.wrongFile("The checksum does not match. Try again.")
+        }
+
+        try DRIV3RMod.unpack(part, to: staged, report: report)
+        try? fm.removeItem(at: downloads)      // the archive is no longer needed: frees 2.7 GB before the disc step
+
+        let discNeed = Int64(3_700_000_000) + Int64(5_100_000_000)
+        let free2 = DRIV3RMod.freeBytes(at: parent)
+        guard free2 >= discNeed else {
+            throw DRIV3RModError.notEnoughSpace("Adding the disc files needs about " + DRIV3RMod.gb(discNeed) + " free; " + DRIV3RMod.gb(free2) + " is free.")
+        }
+        report("Adding the game files from the disc. This can take several minutes.")
+        _ = try DRIV3RInstallShield.install(from: iso, into: drive, mergingInto: staged)
+
+        try fm.createDirectory(at: drive, withIntermediateDirectories: true)
+        do {
+            try fm.moveItem(at: staged, to: game)
+        } catch {
+            throw DRIV3RInstallError.cannotPlace(error.localizedDescription)
+        }
+        return game
     }
 }
