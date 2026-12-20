@@ -315,7 +315,8 @@ jobs:
           test -s "$XZ_LIB" || { echo "::error::liblzma.a was not built"; exit 1; }
           XZ_INC="$PWD/research/xz-${XZ_VER}/src/liblzma/api"
           test -s "$XZ_INC/lzma.h" || { echo "::error::lzma.h not found in $XZ_INC"; exit 1; }
-          nm -g "$XZ_LIB" | grep -Eq ' [Tt] _?lzma_raw_decoder$' || { echo "::error::liblzma.a lacks lzma_raw_decoder"; exit 1; }
+          nm "$XZ_LIB" > "$RUNNER_TEMP/xz-symbols.txt" 2>/dev/null || true
+          grep -Eq ' [Tt] _?lzma_raw_decoder$' "$RUNNER_TEMP/xz-symbols.txt" || { echo "::error::liblzma.a lacks lzma_raw_decoder"; exit 1; }
 
           cmake -S research/libarchive -B build/libarchive-ios "${COMMON[@]}" \
             -DENABLE_LZMA=ON "-DLIBLZMA_LIBRARY=$XZ_LIB" "-DLIBLZMA_INCLUDE_DIR=$XZ_INC" \
@@ -329,8 +330,10 @@ jobs:
           cmake --build build/libarchive-ios --target archive_static --parallel 2 -- -k
           LA_LIB="$(find "$PWD/build/libarchive-ios" -name libarchive.a | head -1)"
           test -s "$LA_LIB" || { echo "::error::libarchive.a was not built"; exit 1; }
-          nm -g "$LA_LIB" | grep -Eq ' [Tt] _?archive_read_support_format_7zip$' || { echo "::error::libarchive.a lacks the 7z reader"; exit 1; }
-          nm "$LA_LIB" | grep -Eq ' U _?lzma_' || { echo "::error::libarchive.a was built without liblzma"; exit 1; }
+          # nm output goes to a file first: with pipefail, a grep -q on a pipe can fail through SIGPIPE.
+          nm "$LA_LIB" > "$RUNNER_TEMP/la-symbols.txt" 2>/dev/null || true
+          grep -Eq ' [Tt] _?archive_read_support_format_7zip$' "$RUNNER_TEMP/la-symbols.txt" || { grep -i 7zip "$RUNNER_TEMP/la-symbols.txt" | head -20; echo "::error::libarchive.a lacks the 7z reader"; exit 1; }
+          grep -Eq ' U _?lzma_' "$RUNNER_TEMP/la-symbols.txt" || { echo "::error::libarchive.a was built without liblzma"; exit 1; }
 
           cp "$XZ_LIB" app/Madeira/liblzma.a
           cp "$LA_LIB" app/Madeira/libarchive.a
