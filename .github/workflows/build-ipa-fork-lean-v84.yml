@@ -4,6 +4,7 @@
 # Runner: xcode-27 (GA, macOS 27 / Xcode 27 / iOS 27 SDK, arm64). Standard public runner is M1/7 GB RAM/14 GB disk; large build may hit resource/time limits. Job timeout is 360 min. NOT YET RUN.
 # Workflow file is below GitHub's 500 KB limit; each individual run block must also stay within 21,000 characters.
 # v83 CHANGE: set CMAKE_MACOSX_BUNDLE=OFF only for the iOS Unshield cross-configure; iOS defaults executable targets to app bundles, but Unshield installs its CLI with RUNTIME DESTINATION only. The iOS build needs libunshield.a, not a bundled CLI.
+# v85 CHANGE (handoff v135): two new steps after the Unshield step build xz 5.8.4 (sha256 checked) and libarchive 3.8.11 (commit checked) as static iOS arm64 libraries and add the streaming 7z extractor driv3r_7z.c (host-tested only, handoff v135); licences copied. Nothing calls it yet.
 # v84 CHANGE: make Unshield's bundled md5 OBJECT-library objects actual sources of the static libunshield archive. Linking OBJECTS through target_link_libraries did not place md5c.c.o in libunshield.a, leaving _MD5Init/_MD5Update undefined at Xcode archive time. Verify those definitions exist in the arm64 archive before Xcode runs.
 # v82 CHANGE: adds a hardened Unshield 1.6.2 static library, ISO cabinet extraction and an Install from disc action; stages workflow assets before the upstream checkout so the approved icon and source assets survive; includes parser regression tests.
 # v76 AUDIT FIXES: GitHub Actions JavaScript actions upgraded to Node 24-compatible majors; icon payload compressed below the 21,000-character run limit; build number defaults to 1016; stale Xcode/permission comments and obsolete compatibility step removed.
@@ -281,6 +282,331 @@ jobs:
           PY
           plutil -lint app/Madeira.xcodeproj/project.pbxproj
           grep -n "libunshield\|DRIV3RInstallShield" app/Madeira.xcodeproj/project.pbxproj app/Madeira/Madeira-Bridging-Header.h
+
+      # DRIV3R 7z EXTRACTOR (handoff v135): static xz (liblzma) and libarchive for iOS arm64, pinned and checked.
+      # Built only for the Definitive Edition mod archive (7z, LZMA2 + BCJ); every other libarchive format library is off.
+      - name: Build xz and libarchive for iOS (7z extractor)
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v cmake >/dev/null 2>&1 || brew install cmake
+          XZ_VER="5.8.4"
+          XZ_SHA="0014c7886930454fe8bd4228665b51af55eeae560ea135c9c4cd33f55b2591d9"
+          LA_COMMIT="03036ffa409a2aa1c5bbad35be2202641a040fda"
+          mkdir -p research build
+          curl -fL --retry 3 -o "$RUNNER_TEMP/xz.tar.gz" "https://github.com/tukaani-project/xz/releases/download/v${XZ_VER}/xz-${XZ_VER}.tar.gz"
+          GOT="$(shasum -a 256 "$RUNNER_TEMP/xz.tar.gz" | cut -d' ' -f1)"
+          test "$GOT" = "$XZ_SHA" || { echo "::error::xz ${XZ_VER} sha256 mismatch: got $GOT"; exit 1; }
+          tar -xzf "$RUNNER_TEMP/xz.tar.gz" -C research
+          git clone https://github.com/libarchive/libarchive.git research/libarchive
+          git -C research/libarchive checkout --detach "$LA_COMMIT"
+          test "$(git -C research/libarchive rev-parse HEAD)" = "$LA_COMMIT" || { echo "::error::libarchive commit mismatch"; exit 1; }
+
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          COMMON=(-DCMAKE_SYSTEM_NAME=iOS "-DCMAKE_OSX_SYSROOT=$IOS_SDK" -DCMAKE_OSX_ARCHITECTURES=arm64
+                  -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 -DCMAKE_TRY_COMPILE_TARGET_TYPE=STATIC_LIBRARY
+                  -DCMAKE_MACOSX_BUNDLE=OFF -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF)
+
+          cmake -S "research/xz-${XZ_VER}" -B build/xz-ios "${COMMON[@]}" \
+            -DXZ_TOOL_XZ=OFF -DXZ_TOOL_XZDEC=OFF -DXZ_TOOL_LZMADEC=OFF -DXZ_TOOL_LZMAINFO=OFF \
+            -DXZ_TOOL_SCRIPTS=OFF -DXZ_TOOL_SYMLINKS=OFF -DXZ_NLS=OFF -DXZ_DOXYGEN=OFF
+          cmake --build build/xz-ios --target liblzma --parallel 2
+          XZ_LIB="$(find "$PWD/build/xz-ios" -name liblzma.a | head -1)"
+          test -s "$XZ_LIB" || { echo "::error::liblzma.a was not built"; exit 1; }
+          XZ_INC="$PWD/research/xz-${XZ_VER}/src/liblzma/api"
+          test -s "$XZ_INC/lzma.h" || { echo "::error::lzma.h not found in $XZ_INC"; exit 1; }
+          nm -g "$XZ_LIB" | grep -Eq ' [Tt] _?lzma_raw_decoder$' || { echo "::error::liblzma.a lacks lzma_raw_decoder"; exit 1; }
+
+          cmake -S research/libarchive -B build/libarchive-ios "${COMMON[@]}" \
+            -DENABLE_LZMA=ON "-DLIBLZMA_LIBRARY=$XZ_LIB" "-DLIBLZMA_INCLUDE_DIR=$XZ_INC" \
+            -DENABLE_ZLIB=OFF -DENABLE_BZip2=OFF -DENABLE_LZ4=OFF -DENABLE_LZO=OFF -DENABLE_ZSTD=OFF \
+            -DENABLE_LIBB2=OFF -DENABLE_LIBXML2=OFF -DENABLE_EXPAT=OFF -DENABLE_OPENSSL=OFF \
+            -DENABLE_NETTLE=OFF -DENABLE_MBEDTLS=OFF -DENABLE_ICONV=OFF -DENABLE_ACL=OFF -DENABLE_XATTR=OFF \
+            -DENABLE_CAT=OFF -DENABLE_CPIO=OFF -DENABLE_TAR=OFF -DENABLE_UNZIP=OFF \
+            -DENABLE_TEST=OFF -DENABLE_INSTALL=OFF -DENABLE_WERROR=OFF
+          cmake --build build/libarchive-ios --target archive_static --parallel 2
+          LA_LIB="$(find "$PWD/build/libarchive-ios" -name libarchive.a | head -1)"
+          test -s "$LA_LIB" || { echo "::error::libarchive.a was not built"; exit 1; }
+          nm -g "$LA_LIB" | grep -Eq ' [Tt] _?archive_read_support_format_7zip$' || { echo "::error::libarchive.a lacks the 7z reader"; exit 1; }
+          nm "$LA_LIB" | grep -Eq ' U _?lzma_' || { echo "::error::libarchive.a was built without liblzma"; exit 1; }
+
+          cp "$XZ_LIB" app/Madeira/liblzma.a
+          cp "$LA_LIB" app/Madeira/libarchive.a
+          cp research/libarchive/libarchive/archive.h research/libarchive/libarchive/archive_entry.h app/Madeira/
+          ls -l app/Madeira/liblzma.a app/Madeira/libarchive.a
+
+      - name: Add the 7z extractor to the app (wrapper source, Xcode project, bridging header)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > app/Madeira/driv3r_7z.h <<'D3R_H_EOF'
+          /* DRIV3R iOS port - streaming 7z extractor (libarchive + liblzma). */
+          #ifndef DRIV3R_7Z_H
+          #define DRIV3R_7Z_H
+          #include <stdint.h>
+          #ifdef __cplusplus
+          extern "C" {
+          #endif
+
+          typedef struct {
+              int64_t files;        /* regular files written */
+              int64_t bytes;        /* bytes written */
+              int64_t dirs;         /* folders created */
+              int64_t bad_names;    /* entries whose name could not be converted (any = failure) */
+              int64_t unsafe_names; /* entries inside the prefix refused as unsafe (any = failure) */
+              int64_t skipped;      /* links and special files inside the prefix (not extracted) */
+              char error[256];      /* empty on success */
+          } d3r7z_result;
+
+          /* Return nonzero from the callback to cancel. Called per file and about every 4 MiB. */
+          typedef int (*d3r7z_progress)(void *ctx, int64_t files, int64_t bytes, const char *path);
+
+          /* Extract entries whose path starts with `prefix` (NULL or "" = everything) into `dest`,
+             with the prefix removed. Returns 0 = done, 1 = failed (see res->error), 2 = cancelled.
+             Streams: memory use does not grow with the size of a solid block. */
+          int d3r7z_extract(const char *archive, const char *prefix, const char *dest,
+                            d3r7z_progress cb, void *ctx, d3r7z_result *res);
+
+          #ifdef __cplusplus
+          }
+          #endif
+          #endif
+          D3R_H_EOF
+          cat > app/Madeira/driv3r_7z.c <<'D3R_C_EOF'
+          /* DRIV3R iOS port - streaming 7z extractor (libarchive + liblzma). See driv3r_7z.h. */
+          #include "driv3r_7z.h"
+          #include "archive.h"
+          #include "archive_entry.h"
+          #include <errno.h>
+          #include <fcntl.h>
+          #include <langinfo.h>
+          #include <locale.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+
+          #define PROGRESS_STEP (4 * 1024 * 1024)
+
+          static void fail(d3r7z_result *r, const char *fmt, const char *a, int e) {
+              if (r->error[0]) return;
+              if (e) snprintf(r->error, sizeof r->error, fmt, a, strerror(e));
+              else snprintf(r->error, sizeof r->error, fmt, a, "");
+          }
+
+          /* A path is safe if it is relative, uses '/' only, and has no empty, "." or ".." part. */
+          static int safe_rel(const char *p) {
+              if (!p || !*p || p[0] == '/') return 0;
+              if (strchr(p, '\\')) return 0;
+              const char *s = p;
+              while (*s) {
+                  const char *e = strchr(s, '/');
+                  size_t n = e ? (size_t)(e - s) : strlen(s);
+                  if (n == 0 && e && e[1] == '\0') break;             /* one trailing slash (folder) */
+                  if (n == 0) return 0;
+                  if (n == 1 && s[0] == '.') return 0;
+                  if (n == 2 && s[0] == '.' && s[1] == '.') return 0;
+                  if (!e) break;
+                  s = e + 1;
+              }
+              return 1;
+          }
+
+          static int mkdirs(const char *path) {
+              char *t = strdup(path);
+              if (!t) return -1;
+              for (char *p = t + 1; *p; p++) {
+                  if (*p != '/') continue;
+                  *p = 0;
+                  if (mkdir(t, 0755) != 0 && errno != EEXIST) { free(t); return -1; }
+                  *p = '/';
+              }
+              int rc = (mkdir(t, 0755) != 0 && errno != EEXIST) ? -1 : 0;
+              free(t);
+              return rc;
+          }
+
+          static int set_utf8_locale(void) {
+              static const char *names[] = {"C.UTF-8", "en_US.UTF-8", "UTF-8", NULL};
+              for (int i = 0; names[i]; i++)
+                  if (setlocale(LC_ALL, names[i])) {
+                      const char *cs = nl_langinfo(CODESET);
+                      if (cs && (strstr(cs, "UTF-8") || strstr(cs, "utf-8") || strstr(cs, "UTF8"))) return 1;
+                  }
+              return 0;
+          }
+
+          int d3r7z_extract(const char *archive_path, const char *prefix, const char *dest,
+                            d3r7z_progress cb, void *ctx, d3r7z_result *res) {
+              memset(res, 0, sizeof *res);
+              if (!archive_path || !dest) { fail(res, "bad arguments%s%s", "", 0); return 1; }
+              if (!prefix) prefix = "";
+              size_t plen = strlen(prefix);
+              if (!set_utf8_locale()) { fail(res, "no UTF-8 locale available%s%s", "", 0); return 1; }
+
+              struct archive *a = archive_read_new();
+              if (!a) { fail(res, "out of memory%s%s", "", 0); return 1; }
+              archive_read_support_format_7zip(a);
+              if (archive_read_open_filename(a, archive_path, 1 << 20) != ARCHIVE_OK) {
+                  fail(res, "cannot open archive: %s%s", archive_error_string(a) ? archive_error_string(a) : "?", 0);
+                  archive_read_free(a);
+                  return 1;
+              }
+              if (mkdirs(dest) != 0) { fail(res, "cannot create %s: %s", dest, errno); archive_read_free(a); return 1; }
+
+              int rc = 0;
+              int64_t since = 0;
+              struct archive_entry *e;
+              int st;
+              while ((st = archive_read_next_header(a, &e)) == ARCHIVE_OK || st == ARCHIVE_WARN) {
+                  const char *name = archive_entry_pathname_utf8(e);
+                  if (!name) { res->bad_names++; archive_read_data_skip(a); continue; }
+                  if (strncmp(name, prefix, plen) != 0) { archive_read_data_skip(a); continue; }
+                  const char *rel = name + plen;
+                  if (!*rel) { archive_read_data_skip(a); continue; }          /* the prefix folder itself */
+                  if (!safe_rel(rel)) { res->unsafe_names++; archive_read_data_skip(a); continue; }
+
+                  size_t full = strlen(dest) + 1 + strlen(rel) + 1;
+                  char *out = malloc(full);
+                  if (!out) { fail(res, "out of memory%s%s", "", 0); rc = 1; break; }
+                  snprintf(out, full, "%s/%s", dest, rel);
+                  size_t ol = strlen(out);
+                  if (ol > 1 && out[ol - 1] == '/') out[ol - 1] = 0;
+
+                  mode_t ft = archive_entry_filetype(e);
+                  if (ft == AE_IFDIR) {
+                      if (mkdirs(out) != 0) { fail(res, "cannot create folder %s: %s", out, errno); rc = 1; free(out); break; }
+                      res->dirs++;
+                      free(out);
+                      continue;
+                  }
+                  if (ft != AE_IFREG) { res->skipped++; archive_read_data_skip(a); free(out); continue; }
+
+                  char *slash = strrchr(out, '/');
+                  if (slash && slash != out) {
+                      *slash = 0;
+                      int m = mkdirs(out);
+                      *slash = '/';
+                      if (m != 0) { fail(res, "cannot create folder for %s: %s", out, errno); rc = 1; free(out); break; }
+                  }
+                  int fd = open(out, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                  if (fd < 0) { fail(res, "cannot write %s: %s", out, errno); rc = 1; free(out); break; }
+                  if (cb && cb(ctx, res->files, res->bytes, rel)) { rc = 2; close(fd); free(out); break; }
+
+                  int64_t got = 0;
+                  const void *buf;
+                  size_t n;
+                  la_int64_t off;
+                  int rd;
+                  while ((rd = archive_read_data_block(a, &buf, &n, &off)) == ARCHIVE_OK || rd == ARCHIVE_WARN) {
+                      const char *p = buf;
+                      size_t left = n;
+                      off_t at = (off_t)off;
+                      while (left) {
+                          ssize_t w = pwrite(fd, p, left, at);
+                          if (w < 0 && errno == EINTR) continue;
+                          if (w <= 0) { fail(res, "write failed for %s: %s", out, errno ? errno : EIO); rc = 1; break; }
+                          p += w; at += w; left -= (size_t)w;
+                      }
+                      if (rc) break;
+                      got += (int64_t)n;
+                      res->bytes += (int64_t)n;
+                      since += (int64_t)n;
+                      if (cb && since >= PROGRESS_STEP) {
+                          since = 0;
+                          if (cb(ctx, res->files, res->bytes, rel)) { rc = 2; break; }
+                      }
+                  }
+                  if (!rc && rd != ARCHIVE_EOF) {
+                      fail(res, "decode failed in %s: %s", rel, 0);
+                      const char *m = archive_error_string(a);
+                      snprintf(res->error, sizeof res->error, "decode failed in %.100s: %.120s", rel, m ? m : "?");
+                      rc = 1;
+                  }
+                  if (!rc && archive_entry_size_is_set(e) && got != (int64_t)archive_entry_size(e)) {
+                      snprintf(res->error, sizeof res->error, "size mismatch in %.150s", rel);
+                      rc = 1;
+                  }
+                  if (close(fd) != 0 && !rc) { fail(res, "close failed for %s: %s", out, errno); rc = 1; }
+                  free(out);
+                  if (rc) break;
+                  res->files++;
+              }
+              if (!rc && st != ARCHIVE_EOF) {
+                  const char *m = archive_error_string(a);
+                  snprintf(res->error, sizeof res->error, "archive read failed: %.200s", m ? m : "?");
+                  rc = 1;
+              }
+              archive_read_close(a);
+              archive_read_free(a);
+              if (!rc && res->bad_names) {
+                  snprintf(res->error, sizeof res->error, "%lld names could not be converted", (long long)res->bad_names);
+                  rc = 1;
+              }
+              if (!rc && res->unsafe_names) {
+                  snprintf(res->error, sizeof res->error, "%lld unsafe paths refused", (long long)res->unsafe_names);
+                  rc = 1;
+              }
+              if (!rc && res->files == 0) { snprintf(res->error, sizeof res->error, "nothing found under the prefix"); rc = 1; }
+              return rc;
+          }
+          D3R_C_EOF
+          test -s app/Madeira/driv3r_7z.c && test -s app/Madeira/driv3r_7z.h
+          python3 - <<'PY'
+          from pathlib import Path
+
+          project = Path("app/Madeira.xcodeproj/project.pbxproj")
+          text = project.read_text(encoding="utf-8")
+
+          def before(anchor, new_line):
+              # insert new_line (a full line) before the one line that starts with anchor
+              global text
+              found = text.count(anchor)
+              if found != 1:
+                  raise SystemExit(f"7z Xcode overlay: expected 1 anchor, found {found}: {anchor[:90]!r}")
+              text = text.replace(anchor, new_line + "\n\t\t" + anchor, 1)
+
+          def after(anchor, new_lines):
+              global text
+              found = text.count(anchor)
+              if found != 1:
+                  raise SystemExit(f"7z Xcode overlay: expected 1 anchor, found {found}: {anchor[:90]!r}")
+              text = text.replace(anchor, anchor + new_lines, 1)
+
+          for identifier in ("A100030A", "A200030A", "A100030B", "A200030B", "A1000B45", "A2000B45"):
+              if identifier in text:
+                  raise SystemExit(f"7z Xcode overlay: identifier already exists: {identifier}")
+
+          before('A1000309 /* libunshield.a in Frameworks */ = {isa = PBXBuildFile;',
+                 'A100030A /* libarchive.a in Frameworks */ = {isa = PBXBuildFile; fileRef = A200030A /* libarchive.a */; };\n\t\t'
+                 'A100030B /* liblzma.a in Frameworks */ = {isa = PBXBuildFile; fileRef = A200030B /* liblzma.a */; };')
+          before('A2000309 /* libunshield.a */ = {isa = PBXFileReference;',
+                 'A200030A /* libarchive.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = libarchive.a; sourceTree = "<group>"; };\n\t\t'
+                 'A200030B /* liblzma.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = liblzma.a; sourceTree = "<group>"; };')
+          after('A1000309 /* libunshield.a in Frameworks */,',
+                '\n\t\t\t\tA100030A /* libarchive.a in Frameworks */,\n\t\t\t\tA100030B /* liblzma.a in Frameworks */,')
+          after('A2000309 /* libunshield.a */,',
+                '\n\t\t\t\tA200030A /* libarchive.a */,\n\t\t\t\tA200030B /* liblzma.a */,')
+          before('A1000B44 /* DRIV3RInstallShield.swift in Sources */ = {isa = PBXBuildFile;',
+                 'A1000B45 /* driv3r_7z.c in Sources */ = {isa = PBXBuildFile; fileRef = A2000B45 /* driv3r_7z.c */; };')
+          before('A2000B44 /* DRIV3RInstallShield.swift */ = {isa = PBXFileReference;',
+                 'A2000B45 /* driv3r_7z.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c; path = driv3r_7z.c; sourceTree = "<group>"; };')
+          after('A1000B44 /* DRIV3RInstallShield.swift in Sources */,',
+                '\n\t\t\t\tA1000B45 /* driv3r_7z.c in Sources */,')
+          after('A2000B44 /* DRIV3RInstallShield.swift */,',
+                '\n\t\t\t\tA2000B45 /* driv3r_7z.c */,')
+          project.write_text(text, encoding="utf-8")
+
+          bridge = Path("app/Madeira/Madeira-Bridging-Header.h")
+          header = bridge.read_text(encoding="utf-8")
+          if "driv3r_7z.h" not in header:
+              header += '\n#include "driv3r_7z.h"\n'
+              bridge.write_text(header, encoding="utf-8")
+          print("7z: linked libarchive.a and liblzma.a, added driv3r_7z.c, bridged driv3r_7z.h")
+          PY
+          plutil -lint app/Madeira.xcodeproj/project.pbxproj
+          grep -n "libarchive\|liblzma\|driv3r_7z" app/Madeira.xcodeproj/project.pbxproj app/Madeira/Madeira-Bridging-Header.h
 
       # ContentView.swift uses iOS 26+ APIs; xcode-27 supplies the iOS 27 SDK.
       - name: DRIV3R Definitive Edition app icon (approved artwork)
@@ -2876,6 +3202,8 @@ jobs:
           set -euo pipefail
           bash build/stage-licenses.sh
           cp research/unshield/LICENSE app/Madeira/licenses/Unshield-MIT-LICENSE.txt
+          cp research/libarchive/COPYING app/Madeira/licenses/libarchive-COPYING.txt
+          cp research/xz-5.8.4/COPYING app/Madeira/licenses/xz-liblzma-COPYING.txt
           cp "$RUNNER_TEMP/driv3r-workflow-assets/assets/UNSHIELD-PATCH-NOTICE.txt" app/Madeira/licenses/Unshield-DRIV3R-HARDENING-NOTICE.txt
 
       # docs/BUILDING.md: "Debug is the configuration that runs the games;
