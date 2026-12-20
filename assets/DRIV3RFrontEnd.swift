@@ -6,6 +6,12 @@
 // Stage 3a (v59) adds a disc-image option that only READS the disc's top level and reports what it found.
 // v117 adds "Add Definitive Edition files": merges the mod's "Definitive Edition" folder over drive_c/DRIV3R.
 
+/// Progress line for the long install (written from background work, shown on the install screen).
+@MainActor final class DRIV3RWorkStatus: ObservableObject {
+    static let shared = DRIV3RWorkStatus()
+    @Published var text = ""
+}
+
 /// Remembers that the game already started once in this run, so that leaving the game does not start it again.
 enum DRIV3RRun {
     static var autoStarted = false
@@ -354,12 +360,13 @@ enum DRIV3RDiscCheck {
     }
 }
 
-enum DRIV3RPhase { case looking, missing, copying, reading, installing, merging, ready }
+enum DRIV3RPhase { case looking, missing, copying, reading, installing, merging, working, ready }
 
 @MainActor struct DRIV3RFrontEnd<Fallback: View>: View {
     let play: (LibraryEntry) -> Void
     let fallback: () -> Fallback
     @ObservedObject private var library = LibraryModel.shared
+    @ObservedObject private var status = DRIV3RWorkStatus.shared
     @State private var phase: DRIV3RPhase = .looking
     @State private var program: URL?
     @State private var note = ""
@@ -437,6 +444,14 @@ enum DRIV3RPhase { case looking, missing, copying, reading, installing, merging,
             Text("Adding the Definitive Edition files. This can take several minutes. Keep the app open.")
                 .multilineTextAlignment(.center)
                 .foregroundStyle(.white.opacity(0.7))
+        case .working:
+            ProgressView().tint(.white)
+            Text(status.text.isEmpty ? "Starting" : status.text)
+                .multilineTextAlignment(.center)
+                .foregroundStyle(.white.opacity(0.7))
+            Text("This takes a while and needs about 9 GB of free storage. Keep the app open.")
+                .font(.footnote).multilineTextAlignment(.center)
+                .foregroundStyle(.white.opacity(0.5))
         case .missing:
             Text("Add your game files to begin.")
                 .foregroundStyle(.white.opacity(0.85))
@@ -448,8 +463,10 @@ enum DRIV3RPhase { case looking, missing, copying, reading, installing, merging,
                 Text(note).font(.footnote).multilineTextAlignment(.center).foregroundStyle(.red.opacity(0.9))
             }
             if discOK {
-                Button("Install game from disc") { installDisc() }
+                Button("Install game (downloads the Definitive Edition, 2.7 GB)") { installAll() }
                     .buttonStyle(.borderedProminent).tint(.red)
+                Button("Install from disc only (no download)") { installDisc() }
+                    .foregroundStyle(.white.opacity(0.85))
             }
             Button("Add Definitive Edition files") { pickingDisc = false; pickingMod = true; picking = true }
                 .buttonStyle(.borderedProminent).tint(.red)
@@ -505,6 +522,42 @@ enum DRIV3RPhase { case looking, missing, copying, reading, installing, merging,
         guard let exe = program, let entry = entry(for: exe) else { return }
         DRIV3RRun.autoStarted = true
         play(entry)
+    }
+
+    /// Mod-first install: downloads and unpacks the Definitive Edition, then adds the disc files it does not have.
+    @MainActor private func installAll() {
+        guard let source = discURL else { return }
+        let scoped = source.startAccessingSecurityScopedResource()
+        let drive = LibraryModel.drive
+        note = ""
+        status.text = "Starting"
+        phase = .working
+        Task {
+            let outcome: Result<URL, Error> = await Task.detached(priority: .userInitiated) { () async -> Result<URL, Error> in
+                do {
+                    let report: @Sendable (String) -> Void = { text in
+                        Task { @MainActor in DRIV3RWorkStatus.shared.text = text }
+                    }
+                    return .success(try await DRIV3RModFirst.install(from: source, into: drive, report: report))
+                } catch {
+                    return .failure(error)
+                }
+            }.value
+            if scoped { source.stopAccessingSecurityScopedResource() }
+            switch outcome {
+            case .success:
+                discNote = "Game files installed."
+                discOK = false
+                await look(autoStart: true)
+                if program == nil {
+                    note = "The game files were installed, but its program was not found."
+                    phase = .missing
+                }
+            case .failure(let error):
+                note = "Installation failed: " + error.localizedDescription
+                phase = .missing
+            }
+        }
     }
 
     /// Extracts the ISO cabinet files, unpacks the game's files and registers the resulting program.
