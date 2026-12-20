@@ -4,6 +4,7 @@
 # Runner: xcode-27 (GA, macOS 27 / Xcode 27 / iOS 27 SDK, arm64). Standard public runner is M1/7 GB RAM/14 GB disk; large build may hit resource/time limits. Job timeout is 360 min. NOT YET RUN.
 # Workflow file is below GitHub's 500 KB limit; each individual run block must also stay within 21,000 characters.
 # v83 CHANGE: set CMAKE_MACOSX_BUNDLE=OFF only for the iOS Unshield cross-configure; iOS defaults executable targets to app bundles, but Unshield installs its CLI with RUNTIME DESTINATION only. The iOS build needs libunshield.a, not a bundled CLI.
+# v86 CHANGE (handoff v147): run #9 failed at the final link with undefined _d3r7z_extract (driv3r_7z.c was not in the link when added through the Sources phase). The wrapper is now compiled in its own step into libdriv3r7z.a (nm-checked) and linked through the Frameworks phase like libunshield.a; the Archive step failure dump now shows the objects behind an undefined symbol.
 # v85 CHANGE (handoff v135): two new steps after the Unshield step build xz 5.8.4 (sha256 checked) and libarchive 3.8.11 (commit checked) as static iOS arm64 libraries and add the streaming 7z extractor driv3r_7z.c (host-tested only, handoff v135); licences copied. Nothing calls it yet.
 # v84 CHANGE: make Unshield's bundled md5 OBJECT-library objects actual sources of the static libunshield archive. Linking OBJECTS through target_link_libraries did not place md5c.c.o in libunshield.a, leaving _MD5Init/_MD5Update undefined at Xcode archive time. Verify those definitions exist in the arm64 archive before Xcode runs.
 # v82 CHANGE: adds a hardened Unshield 1.6.2 static library, ISO cabinet extraction and an Install from disc action; stages workflow assets before the upstream checkout so the approved icon and source assets survive; includes parser regression tests.
@@ -558,6 +559,21 @@ jobs:
           }
           D3R_C_EOF
           test -s app/Madeira/driv3r_7z.c && test -s app/Madeira/driv3r_7z.h
+          # v86: compile the wrapper here (compiler errors show in this step, not buried in the Archive log) and link it as a
+          # static library through the Frameworks phase, the route that is proven for libunshield.a. The .c file leaves app/Madeira
+          # so Xcode can never compile it a second time.
+          mkdir -p research/driv3r-7z build/driv3r-7z
+          mv app/Madeira/driv3r_7z.c research/driv3r-7z/driv3r_7z.c
+          D3R_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          xcrun --sdk iphoneos clang -arch arm64 -isysroot "$D3R_SDK" -miphoneos-version-min=17.0 -O2 -Wall -Wextra \
+            -I app/Madeira -c research/driv3r-7z/driv3r_7z.c -o build/driv3r-7z/driv3r_7z.o
+          rm -f app/Madeira/libdriv3r7z.a
+          xcrun --sdk iphoneos libtool -static -o app/Madeira/libdriv3r7z.a build/driv3r-7z/driv3r_7z.o
+          # nm output goes to a file first (pipefail plus grep -q can fail through SIGPIPE).
+          nm app/Madeira/libdriv3r7z.a > "$RUNNER_TEMP/d3r-symbols.txt" 2>/dev/null || true
+          grep -Eq ' T _d3r7z_extract$' "$RUNNER_TEMP/d3r-symbols.txt" || { cat "$RUNNER_TEMP/d3r-symbols.txt"; echo "::error::libdriv3r7z.a does not define d3r7z_extract"; exit 1; }
+          grep -Eq ' U _archive_read_support_format_7zip$' "$RUNNER_TEMP/d3r-symbols.txt" || { echo "::error::libdriv3r7z.a does not use libarchive"; exit 1; }
+          ls -l app/Madeira/libdriv3r7z.a
           python3 - <<'PY'
           from pathlib import Path
 
@@ -579,28 +595,22 @@ jobs:
                   raise SystemExit(f"7z Xcode overlay: expected 1 anchor, found {found}: {anchor[:90]!r}")
               text = text.replace(anchor, anchor + new_lines, 1)
 
-          for identifier in ("A100030A", "A200030A", "A100030B", "A200030B", "A1000B45", "A2000B45"):
+          for identifier in ("A100030A", "A200030A", "A100030B", "A200030B", "A100030C", "A200030C"):
               if identifier in text:
                   raise SystemExit(f"7z Xcode overlay: identifier already exists: {identifier}")
 
           before('A1000309 /* libunshield.a in Frameworks */ = {isa = PBXBuildFile;',
                  'A100030A /* libarchive.a in Frameworks */ = {isa = PBXBuildFile; fileRef = A200030A /* libarchive.a */; };\n\t\t'
-                 'A100030B /* liblzma.a in Frameworks */ = {isa = PBXBuildFile; fileRef = A200030B /* liblzma.a */; };')
+                 'A100030B /* liblzma.a in Frameworks */ = {isa = PBXBuildFile; fileRef = A200030B /* liblzma.a */; };\n\t\t'
+                 'A100030C /* libdriv3r7z.a in Frameworks */ = {isa = PBXBuildFile; fileRef = A200030C /* libdriv3r7z.a */; };')
           before('A2000309 /* libunshield.a */ = {isa = PBXFileReference;',
                  'A200030A /* libarchive.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = libarchive.a; sourceTree = "<group>"; };\n\t\t'
-                 'A200030B /* liblzma.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = liblzma.a; sourceTree = "<group>"; };')
+                 'A200030B /* liblzma.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = liblzma.a; sourceTree = "<group>"; };\n\t\t'
+                 'A200030C /* libdriv3r7z.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = libdriv3r7z.a; sourceTree = "<group>"; };')
           after('A1000309 /* libunshield.a in Frameworks */,',
-                '\n\t\t\t\tA100030A /* libarchive.a in Frameworks */,\n\t\t\t\tA100030B /* liblzma.a in Frameworks */,')
+                '\n\t\t\t\tA100030A /* libarchive.a in Frameworks */,\n\t\t\t\tA100030B /* liblzma.a in Frameworks */,\n\t\t\t\tA100030C /* libdriv3r7z.a in Frameworks */,')
           after('A2000309 /* libunshield.a */,',
-                '\n\t\t\t\tA200030A /* libarchive.a */,\n\t\t\t\tA200030B /* liblzma.a */,')
-          before('A1000B44 /* DRIV3RInstallShield.swift in Sources */ = {isa = PBXBuildFile;',
-                 'A1000B45 /* driv3r_7z.c in Sources */ = {isa = PBXBuildFile; fileRef = A2000B45 /* driv3r_7z.c */; };')
-          before('A2000B44 /* DRIV3RInstallShield.swift */ = {isa = PBXFileReference;',
-                 'A2000B45 /* driv3r_7z.c */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c; path = driv3r_7z.c; sourceTree = "<group>"; };')
-          after('A1000B44 /* DRIV3RInstallShield.swift in Sources */,',
-                '\n\t\t\t\tA1000B45 /* driv3r_7z.c in Sources */,')
-          after('A2000B44 /* DRIV3RInstallShield.swift */,',
-                '\n\t\t\t\tA2000B45 /* driv3r_7z.c */,')
+                '\n\t\t\t\tA200030A /* libarchive.a */,\n\t\t\t\tA200030B /* liblzma.a */,\n\t\t\t\tA200030C /* libdriv3r7z.a */,')
           project.write_text(text, encoding="utf-8")
 
           bridge = Path("app/Madeira/Madeira-Bridging-Header.h")
@@ -608,10 +618,10 @@ jobs:
           if "driv3r_7z.h" not in header:
               header += '\n#include "driv3r_7z.h"\n'
               bridge.write_text(header, encoding="utf-8")
-          print("7z: linked libarchive.a and liblzma.a, added driv3r_7z.c, bridged driv3r_7z.h")
+          print("7z: linked libarchive.a, liblzma.a and libdriv3r7z.a, bridged driv3r_7z.h")
           PY
           plutil -lint app/Madeira.xcodeproj/project.pbxproj
-          grep -n "libarchive\|liblzma\|driv3r_7z" app/Madeira.xcodeproj/project.pbxproj app/Madeira/Madeira-Bridging-Header.h
+          grep -n "libarchive\|liblzma\|libdriv3r7z\|driv3r_7z" app/Madeira.xcodeproj/project.pbxproj app/Madeira/Madeira-Bridging-Header.h
 
       # ContentView.swift uses iOS 26+ APIs; xcode-27 supplies the iOS 27 SDK.
       - name: DRIV3R Definitive Edition app icon (approved artwork)
@@ -3268,7 +3278,12 @@ jobs:
             # symbol list needs matching on its own terms.
             echo "===== linker diagnostics ====="
             grep -E "Undefined symbol|^ld: |symbol\(s\) not found|referenced from|duplicate symbol" \
-              "$GITHUB_WORKSPACE/archive.log" | head -40
+              "$GITHUB_WORKSPACE/archive.log" | grep -v "can not be referenced from" | head -40
+            # v86: the object that needs an undefined symbol is on the lines AFTER "Undefined symbols".
+            echo "===== undefined symbols with the objects that need them ====="
+            grep -A8 "^Undefined symbols" "$GITHUB_WORKSPACE/archive.log" | cut -c1-240 | head -40
+            echo "===== extractor mentions ====="
+            grep -n "d3r7z\|driv3r_7z\|libdriv3r7z" "$GITHUB_WORKSPACE/archive.log" | cut -c1-240 | head -12
             echo "===== failing build commands ====="
             sed -n '/The following build commands failed/,/failures)/p' \
               "$GITHUB_WORKSPACE/archive.log" | cut -c1-200 | head -15
