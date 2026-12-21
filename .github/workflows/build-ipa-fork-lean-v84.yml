@@ -1,3 +1,4 @@
+# v89 CHANGE (handoff v273): Library.swift edit (exact match, count 1) so typed keys are held down for 55 ms, one at a time (names could not be typed).
 # VERIFIED BASE: derived from thebcd69/bcd-games at pinned commit aacc5d9f0db168c7fd6a2c311c9ba3230dac2d2f (BCD 0.1.1014).
 # FORK CHANGES: game-specific identity/front screen, manual game-folder import/launch, ISO 9660 cabinet extraction + hardened Unshield install (never runs setup.exe), ad-hoc IPA packaging for later sideload re-signing.
 # LEAN: removes 676 check-only steps from upstream; it does not remove build steps.
@@ -305,6 +306,10 @@ jobs:
               ("        let g = GameSurfaceLayout.map(point: p, guest: guestSize(),",
                "        p = DRIV3RPicture.unzoom(p, base: GameSurfaceLayout.rect(guest: guestSize(), aspect: drawableAspect(), bounds: surfaceArea, mode: effectiveDisplayMode()))   // DRIV3R\n"
                "        let g = GameSurfaceLayout.map(point: p, guest: guestSize(),", 1),
+          ])
+          edit("app/Madeira/Library.swift", [
+              ("    func press(_ vk: Int32) { winios_post_key(vk, 1); winios_post_key(vk, 0) }\n    func insertText(_ text: String) {\n        HardwareInput.shared.cancelPaste()   // typing by hand ends a paste still being delivered\n        for ch in text {\n            guard let (vk, shift) = MetalBackedView.vkForChar(ch) else { continue }\n            let temporary = shift && !held.contains(0x10)\n            if temporary { winios_post_key(0x10, 1) }; press(vk); if temporary { winios_post_key(0x10, 0) }\n        }\n    }\n",
+               "    func press(_ vk: Int32) { DRIV3RKeys.queue.async { DRIV3RKeys.tap(vk) } }   // DRIV3R: held briefly so the game sees it\n    func insertText(_ text: String) {\n        HardwareInput.shared.cancelPaste()   // typing by hand ends a paste still being delivered\n        let shiftHeld = held.contains(0x10)\n        let keys = text.compactMap { MetalBackedView.vkForChar($0) }\n        DRIV3RKeys.queue.async {   // DRIV3R: one key at a time, each held briefly\n            for (vk, shift) in keys {\n                let temporary = shift && !shiftHeld\n                if temporary { winios_post_key(0x10, 1); usleep(25_000) }\n                DRIV3RKeys.tap(vk)\n                if temporary { winios_post_key(0x10, 0); usleep(25_000) }\n            }\n        }\n    }\n", 1),
           ])
           edit("app/Madeira/BCDSessionRecorderLive.swift", [
               ("get { UserDefaults.standard.object(forKey: askKey) == nil || UserDefaults.standard.bool(forKey: askKey) }",
