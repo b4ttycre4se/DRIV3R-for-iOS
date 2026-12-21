@@ -7,7 +7,7 @@
 # v88 CHANGE (handoff v189): new step "DRIV3R game layer (controls and screens)" after the first-screen step. It appends assets/DRIV3RGameLayer.swift
 # to BCDAddGameLive.swift and makes exact-match edits (each asserts its count) to BCDSession.swift, BCDSessionLive.swift, BCDTouchControls.swift and
 # TouchGamepad.swift: our start screen, menu button and pause screen replace BCD's; icon faces ("sf:" marker); the BCD session line is hidden;
-# a short tap inside a stick zone is passed to the game as a click; the camera stick is scaled by DRIV3RLook.scale. Modified BCD files (GPL-3.0 section 5).
+# a short still tap inside a stick zone is passed to the game as a touch mapped by the game view itself (v192; no pointer); the camera stick is scaled by DRIV3RLook.scale. Modified BCD files (GPL-3.0 section 5).
 # v87 CHANGE (handoff v148): build 1020 linked, but the app stopped with "no UTF-8 locale available" (iOS offers no UTF-8 locale to setlocale). libarchive's archive_string.c now gets nl_langinfo(CODESET) replaced by "UTF-8" at build time (asserted), and the wrapper no longer requires a locale.
 # v86 CHANGE (handoff v147): run #9 failed at the final link with undefined _d3r7z_extract (driv3r_7z.c was not in the link when added through the Sources phase). The wrapper is now compiled in its own step into libdriv3r7z.a (nm-checked) and linked through the Frameworks phase like libunshield.a; the Archive step failure dump now shows the objects behind an undefined symbol.
 # v85 CHANGE (handoff v135): two new steps after the Unshield step build xz 5.8.4 (sha256 checked) and libarchive 3.8.11 (commit checked) as static iOS arm64 libraries and add the streaming 7z extractor driv3r_7z.c (host-tested only, handoff v135); licences copied. Nothing calls it yet.
@@ -246,7 +246,7 @@ jobs:
                "            guard let finger = fingers.removeValue(forKey: ObjectIdentifier(touch)) else { continue }\n"
                "            if let t = driv3rTaps.removeValue(forKey: ObjectIdentifier(touch)) {\n"
                "                let here = touch.location(in: self)\n"
-               "                if hypot(here.x - t.point.x, here.y - t.point.y) < 12 && touch.timestamp - t.time < 0.35 { DRIV3RTap.send(touch, from: self) }\n"
+               "                if hypot(here.x - t.point.x, here.y - t.point.y) < 12 && touch.timestamp - t.time < 0.35 { DRIV3RTap.send(touch) }\n"
                "            }\n            if latches && held == nil", 1),
               ("            let (x, y) = TouchPadAction.vector(x: Double((point.x - finger.start.x) / radius),\n                                              y: Double((finger.start.y - point.y) / radius))\n",
                "            let lookScale = action == \"RS\" ? DRIV3RLook.scale : 1.0\n"
