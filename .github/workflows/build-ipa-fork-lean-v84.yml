@@ -84,12 +84,41 @@ jobs:
           cp -R assets patches "$RUNNER_TEMP/driv3r-workflow-assets/"
 
       # Change the dispatch input `bcd_ref` (a commit SHA, tag or branch) to build another revision.
+      # v257: thebcd69's repos are gone. Use the workflow owner's own forks if all five exist, else ioraysilva's forks.
+      # The commits are pinned by SHA, so either source gives the same files or the step fails.
+      - name: Pick BCD source
+        id: bcd
+        shell: bash
+        run: |
+          set -euo pipefail
+          owner="${{ github.repository_owner }}"
+          for r in games wine fex dxmt dock; do
+            GIT_TERMINAL_PROMPT=0 git ls-remote "https://github.com/$owner/bcd-$r.git" HEAD >/dev/null 2>&1 < /dev/null || owner=ioraysilva
+          done
+          echo "owner=$owner" >> "$GITHUB_OUTPUT"
+          echo "::notice::BCD source from github.com/$owner"
+
       - uses: actions/checkout@v5
         with:
-          repository: thebcd69/bcd-games
+          repository: ${{ steps.bcd.outputs.owner }}/bcd-games
           ref: ${{ inputs.bcd_ref || 'aacc5d9f0db168c7fd6a2c311c9ba3230dac2d2f' }}
-          submodules: recursive
+          submodules: false
           persist-credentials: false
+
+      - name: Fetch BCD submodules
+        shell: bash
+        env:
+          BCD_OWNER: ${{ steps.bcd.outputs.owner }}
+        run: |
+          set -euo pipefail
+          base="https://github.com/$BCD_OWNER"
+          git submodule init
+          git config submodule.wine.url "$base/bcd-wine.git"
+          git config submodule.FEX.url "$base/bcd-fex.git"
+          git config submodule.dxmt.url "$base/bcd-dxmt.git"
+          git config submodule.madeira-dock.url "$base/bcd-dock.git"
+          git submodule update --init --recursive --depth 1
+          git submodule status
 
       # DRIV3R OVERLAY (handoff v40), applied right after checkout and BEFORE any build.
       # Modified BCD files (marked here as GPL-3.0 section 5 requires, with the date of the build in the log):
@@ -2164,33 +2193,24 @@ jobs:
           INC="$GITHUB_WORKSPACE/madeira-d3d12/third_party/metal-shader-converter/include"
           DEST=app/Madeira/d3d12/libmetalirconverter.dylib
           OLD=073f903be98e973ff38f4d79f2c48d61ef938754a77b1caedda79c9f05a068c2
-          NEW=0d1539d7158b3337607cef6702cdc228ec8ff4122f51d1f5643b72b6593516f1
+          # v257: BCD's release IPA is gone. Upstream Madeira tracks the same library, and its hash is the one deps.sh already pins.
           if [ ! -f "$DEST" ]; then
-            curl -fL --retry 3 --retry-delay 5 -o /tmp/bcd-release.ipa "https://github.com/thebcd69/bcd-games/releases/download/v0.1.1014/BCD.ipa"
-            ls -l /tmp/bcd-release.ipa
             mkdir -p "$(dirname "$DEST")"
-            unzip -p /tmp/bcd-release.ipa "Payload/Madeira.app/d3d12/libmetalirconverter.dylib" > "$DEST"
-            rm -f /tmp/bcd-release.ipa
+            curl -fL --retry 3 --retry-delay 5 -o "$DEST" "https://raw.githubusercontent.com/willfaust/Madeira/main/app/Madeira/d3d12/libmetalirconverter.dylib"
           fi
           got=$(shasum -a 256 "$DEST" | cut -d' ' -f1)
           echo "library sha256: $got ($(wc -c < "$DEST" | tr -d ' ') bytes)"
-          if [ "$got" != "$NEW" ]; then
-            echo "::error::libmetalirconverter.dylib from the release IPA has sha256 $got, expected $NEW"
+          if [ "$got" != "$OLD" ]; then
+            echo "::error::libmetalirconverter.dylib has sha256 $got, expected $OLD"
             exit 1
           fi
-          if ! grep -q "$OLD" build/madeira-d3d12/deps.sh; then
-            echo "::error::build/madeira-d3d12/deps.sh does not contain the pinned hash $OLD, so it cannot be repointed"
-            grep -n -i "sha\|dylib" build/madeira-d3d12/deps.sh || true
-            exit 1
-          fi
-          perl -pi -e "s/$OLD/$NEW/g" build/madeira-d3d12/deps.sh
           if ! bash -c 'source build/madeira-d3d12/deps.sh'; then
             echo "::error::the Metal Shader Converter still does not match its pinned hashes (build/madeira-d3d12/deps.sh)"
             exit 1
           fi
           echo "MADEIRA_MSC_INCLUDE=$INC" >> "$GITHUB_ENV"
           V=$(grep -E "define IR_VERSION_(MAJOR|MINOR|PATCH)" "$INC/metal_irconverter/ir_version.h" | awk '{print $3}' | paste -sd. -)
-          echo "::notice::Metal Shader Converter $V: headers from the source tree, iOS library from the official BCD 0.1.1014 release"
+          echo "::notice::Metal Shader Converter $V: headers from the source tree, iOS library from upstream Madeira"
 
       # Upstream's Madeira Dock (Steam library helper): dockhost.exe is a build
       # output; without it the Dock stays hidden, so a failure here only warns.
