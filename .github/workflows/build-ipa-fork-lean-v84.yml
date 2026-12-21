@@ -1783,7 +1783,8 @@ jobs:
           cat > "$T/driv3r_state.c" <<'CSRC'
           /* DRIV3R in-car state reader (32-bit .asi, loaded by the game's Ultimate ASI Loader from scripts\).
              Reads the CANDIDATE on-foot flag of the V1.2 exe: byte at [[0x8AC4B0]+0x10]+0x1F8, 1 = on foot (UNPROVEN).
-             Writes C:\driv3r_state.bin (1 byte: 0 not in a game world, 1 on foot, 2 in a vehicle) and C:\driv3r_state.log (raw values). */
+             Writes C:\driv3r_state.bin (1 byte: 0 not in a game world, 1 on foot, 2 in a vehicle,
+             3 flag not set and no player vehicle at [0x8AC438], UNPROVEN) and C:\driv3r_state.log (raw values). */
           #include <windows.h>
 
           static HANDLE bin, logf;
@@ -1808,19 +1809,20 @@ jobs:
           static DWORD WINAPI run(LPVOID arg) {
               DWORD base = (DWORD)GetModuleHandleA(NULL);
               DWORD g = base + (0x8AC4B0 - 0x400000);
+              DWORD vg = base + (0x8AC438 - 0x400000);
               int last = -1, lastraw = -1;
-              char line[200];
+              char line[256];
               char *o;
               (void)arg;
               bin = CreateFileA("C:\\driv3r_state.bin", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
               logf = CreateFileA("C:\\driv3r_state.log", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
               o = line; lstrcpyA(o, "start base="); o += 11; o = hex(o, base, 8); *o++ = '\r'; *o++ = '\n'; *o = 0; put(line);
               for (;;) {
-                  DWORD A = 0, B = 0, t;
+                  DWORD A = 0, B = 0, V = 0, t;
                   int raw = -1, st = 0;
                   if (ok((void *)g, 4)) A = *(DWORD *)g;
                   if (A && ok((void *)(A + 0x10), 4)) B = *(DWORD *)(A + 0x10);
-                  if (B && ok((void *)(B + 0x1F8), 1)) { raw = *(BYTE *)(B + 0x1F8); st = (raw == 1) ? 1 : 2; }
+                  if (B && ok((void *)(B + 0x1F8), 1)) { raw = *(BYTE *)(B + 0x1F8); if (ok((void *)vg, 4)) V = *(DWORD *)vg; st = (raw == 1) ? 1 : (V ? 2 : 3); }
                   if (st != last || raw != lastraw) {
                       DWORD w; BYTE b = (BYTE)st; int i;
                       last = st; lastraw = raw;
@@ -1830,6 +1832,7 @@ jobs:
                       lstrcpyA(o, " A="); o += 3; o = hex(o, A, 8);
                       lstrcpyA(o, " B="); o += 3; o = hex(o, B, 8);
                       lstrcpyA(o, " flag="); o += 6; o = hex(o, (DWORD)(raw & 0xFFFF), 4);
+                      lstrcpyA(o, " V="); o += 3; o = hex(o, V, 8);
                       lstrcpyA(o, " state="); o += 7; o = hex(o, (DWORD)st, 1);
                       *o++ = '\r'; *o++ = '\n'; *o = 0; put(line);
                       if (B && ok((void *)(B + 0x1D0), 64)) {   /* 64 bytes around the flag, for finding the right byte if the value is wrong */
