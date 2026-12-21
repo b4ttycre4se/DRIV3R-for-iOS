@@ -1,3 +1,4 @@
+# 1.0.0 CHANGE (handoff v281): release version 1.0.0; the build number still comes from the input.
 # v89 CHANGE (handoff v273): Library.swift edit (exact match, count 1) so typed keys are held down for 55 ms, one at a time (names could not be typed).
 # VERIFIED BASE: derived from thebcd69/bcd-games at pinned commit aacc5d9f0db168c7fd6a2c311c9ba3230dac2d2f (BCD 0.1.1014).
 # FORK CHANGES: game-specific identity/front screen, manual game-folder import/launch, ISO 9660 cabinet extraction + hardened Unshield install (never runs setup.exe), ad-hoc IPA packaging for later sideload re-signing.
@@ -165,6 +166,12 @@ jobs:
           print("overlay: bundle id", NEW, "| app name Driv3r: Definitive Edition | IPA prefix Driv3r Definitive Edition | applied", datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds"))
           PY
           grep -n "com.bc.driv3rios" app/Madeira.xcodeproj/project.pbxproj tools/ota-variants.py
+          # v1.0.0: stop here, in minutes, if the packaging script insists on 0.1.x version numbers.
+          grep -niE "version" tools/ota-variants.py || true
+          if grep -nE "[\"']0\.1\.|0\\\.1\\\." tools/ota-variants.py; then
+            echo "::error::tools/ota-variants.py expects version 0.1.x; send these lines back"
+            exit 1
+          fi
 
       # DRIV3R FIRST SCREEN (handoff v55), applied right after the identity overlay and BEFORE any build.
       # Modified BCD files (marked here as GPL-3.0 section 5 requires):
@@ -3471,17 +3478,16 @@ jobs:
 
       # docs/BUILDING.md: "Debug is the configuration that runs the games;
       # Release builds have crashed the guest."
-      # Version = 0.1.<build_number> from the workflow_dispatch input (default
-      # 1016, following the user-tested 0.1.1015 IPA). It is stamped
+      # Version 1.0.0 (release). The build number is the workflow_dispatch input. It is stamped
       # into the app and IPA name so an installed copy can be matched to its build.
-      - name: Stamp version 0.1.${{ steps.bn.outputs.n }}
+      - name: Stamp version 1.0.0
         shell: bash
         run: |
           /usr/libexec/PlistBuddy \
-            -c "Set :CFBundleShortVersionString 0.1.${{ steps.bn.outputs.n }}" \
+            -c "Set :CFBundleShortVersionString 1.0.0" \
             -c "Set :CFBundleVersion ${{ steps.bn.outputs.n }}" \
             app/Madeira/Info.plist
-          echo "::notice::version 0.1.${{ steps.bn.outputs.n }} (build ${{ steps.bn.outputs.n }})"
+          echo "::notice::version 1.0.0 (build ${{ steps.bn.outputs.n }})"
           # Record the actual checked-out BCD source commit/repository plus the workflow repository/run; the D3D12 shader
           # cache identity (tools/build-madeira-d3d12-dll.sh) is only printed:
           # a new one means every D3D12 game converts its shaders once again.
@@ -3560,7 +3566,7 @@ jobs:
                   "CFBundleIdentifier": "com.bc.driv3rios",
                   "CFBundleDisplayName": "Driv3r: Definitive Edition",
                   "CFBundleName": "Driv3r: Definitive Edition",
-                  "CFBundleShortVersionString": f"0.1.{build}",
+                  "CFBundleShortVersionString": "1.0.0",
                   "CFBundleVersion": build,
               }
               for key, value in expected.items():
@@ -3575,7 +3581,7 @@ jobs:
                   ext = plistlib.loads(z.read(rel))
                   if ext.get("CFBundleIdentifier") != bundle:
                       raise SystemExit(f"IPA verification failed: {rel} has unexpected bundle id {ext.get('CFBundleIdentifier')!r}")
-          print(f"Verified {paths[0]}: Driv3r: Definitive Edition, bundle com.bc.driv3rios, version 0.1.{build}")
+          print(f"Verified {paths[0]}: Driv3r: Definitive Edition, bundle com.bc.driv3rios, version 1.0.0 (build {build})")
           print("Note: package is ad-hoc signed and has no provisioning profile; a sideloader must re-sign it.")
           PY
 
