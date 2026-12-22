@@ -1784,7 +1784,7 @@ jobs:
           /* DRIV3R in-car state reader (32-bit .asi, loaded by the game's Ultimate ASI Loader from scripts\).
              Reads the CANDIDATE on-foot flag of the V1.2 exe: byte at [[0x8AC4B0]+0x10]+0x1F8, 1 = on foot (UNPROVEN).
              Writes C:\driv3r_state.bin (1 byte: 0 not in a game world, 1 on foot, 2 in a vehicle,
-             3 flag not set and no player vehicle at [0x8AC438], UNPROVEN) and C:\driv3r_state.log (raw values).
+             3 neither on foot (+0x1F8) nor in a vehicle (+0x1FC): the start of a story; [0x8AC438] is only logged) and C:\driv3r_state.log (raw values).
              v296: adds 0x10 while the game has an in-game menu or cutscene open: the game's own count at [[0x8AC588]+0x168]
              (raised by ingamemenu_enter / igcs_enter, lowered by the matching leave; read from the exe's code). */
           #include <windows.h>
@@ -1825,7 +1825,7 @@ jobs:
                   int raw = -1, st = 0;
                   if (ok((void *)g, 4)) A = *(DWORD *)g;
                   if (A && ok((void *)(A + 0x10), 4)) B = *(DWORD *)(A + 0x10);
-                  if (B && ok((void *)(B + 0x1F8), 1)) { raw = *(BYTE *)(B + 0x1F8); if (ok((void *)vg, 4)) V = *(DWORD *)vg; st = (raw == 1) ? 1 : (V ? 2 : 3); }
+                  if (B && ok((void *)(B + 0x1F8), 1)) { raw = *(BYTE *)(B + 0x1F8); if (ok((void *)vg, 4)) V = *(DWORD *)vg; st = (raw == 1) ? 1 : ((ok((void *)(B + 0x1FC), 1) && *(BYTE *)(B + 0x1FC) == 1) ? 2 : 3); }
                   if (ok((void *)mg, 4)) M = *(DWORD *)mg;
                   if (M && ok((void *)(M + 0x168), 4)) open = *(DWORD *)(M + 0x168);
                   if (st && open > 0 && open < 64) st |= 0x10;   /* a game screen or cutscene is up */
@@ -3488,16 +3488,16 @@ jobs:
 
       # docs/BUILDING.md: "Debug is the configuration that runs the games;
       # Release builds have crashed the guest."
-      # Version 1.0.0 (release). The build number is the workflow_dispatch input. It is stamped
+      # Version 1.0.1 (release). The build number is the workflow_dispatch input. It is stamped
       # into the app and IPA name so an installed copy can be matched to its build.
-      - name: Stamp version 1.0.0
+      - name: Stamp version 1.0.1
         shell: bash
         run: |
           /usr/libexec/PlistBuddy \
-            -c "Set :CFBundleShortVersionString 1.0.0" \
+            -c "Set :CFBundleShortVersionString 1.0.1" \
             -c "Set :CFBundleVersion ${{ steps.bn.outputs.n }}" \
             app/Madeira/Info.plist
-          echo "::notice::version 1.0.0 (build ${{ steps.bn.outputs.n }})"
+          echo "::notice::version 1.0.1 (build ${{ steps.bn.outputs.n }})"
           # Record the actual checked-out BCD source commit/repository plus the workflow repository/run; the D3D12 shader
           # cache identity (tools/build-madeira-d3d12-dll.sh) is only printed:
           # a new one means every D3D12 game converts its shaders once again.
@@ -3576,7 +3576,7 @@ jobs:
                   "CFBundleIdentifier": "com.bc.driv3rios",
                   "CFBundleDisplayName": "Driv3r: Definitive Edition",
                   "CFBundleName": "Driv3r: Definitive Edition",
-                  "CFBundleShortVersionString": "1.0.0",
+                  "CFBundleShortVersionString": "1.0.1",
                   "CFBundleVersion": build,
               }
               for key, value in expected.items():
@@ -3591,7 +3591,7 @@ jobs:
                   ext = plistlib.loads(z.read(rel))
                   if ext.get("CFBundleIdentifier") != bundle:
                       raise SystemExit(f"IPA verification failed: {rel} has unexpected bundle id {ext.get('CFBundleIdentifier')!r}")
-          print(f"Verified {paths[0]}: Driv3r: Definitive Edition, bundle com.bc.driv3rios, version 1.0.0 (build {build})")
+          print(f"Verified {paths[0]}: Driv3r: Definitive Edition, bundle com.bc.driv3rios, version 1.0.1 (build {build})")
           print("Note: package is ad-hoc signed and has no provisioning profile; a sideloader must re-sign it.")
           PY
 
