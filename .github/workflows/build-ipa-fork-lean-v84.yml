@@ -1808,6 +1808,30 @@ jobs:
               return o + digits;
           }
 
+          /* v311: cutscenes counted apart from menus. 0x7891A0 is the vtable slot of the game's event listener 0x540F40,
+             which adds both kinds into one count. thiscall with two stack arguments = fastcall with a spare EDX. */
+          typedef DWORD (__fastcall *listener)(void *, void *, const char *, DWORD);
+          static listener game_listener;
+          static volatile long cuts = 0;
+
+          static DWORD __fastcall on_event(void *self, void *edx, const char *name, DWORD arg) {
+              if (name && !lstrcmpA(name, "igcs_enter")) cuts++;
+              else if (name && !lstrcmpA(name, "igcs_leave") && cuts > 0) cuts--;
+              return game_listener(self, edx, name, arg);
+          }
+
+          static int hook(DWORD base) {
+              DWORD *slot = (DWORD *)(base + (0x7891A0 - 0x400000));
+              DWORD old;
+              if (!ok(slot, 4) || *slot != base + (0x540F40 - 0x400000)) return 0;
+              if (!VirtualProtect(slot, 4, PAGE_READWRITE, &old)) return 0;
+              game_listener = (listener)*slot;
+              *slot = (DWORD)on_event;
+              VirtualProtect(slot, 4, old, &old);
+              return 1;
+          }
+
+
           static DWORD WINAPI run(LPVOID arg) {
               DWORD base = (DWORD)GetModuleHandleA(NULL);
               DWORD g = base + (0x8AC4B0 - 0x400000);
@@ -1820,6 +1844,7 @@ jobs:
               bin = CreateFileA("C:\\driv3r_state.bin", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
               logf = CreateFileA("C:\\driv3r_state.log", GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
               o = line; lstrcpyA(o, "start base="); o += 11; o = hex(o, base, 8); *o++ = '\r'; *o++ = '\n'; *o = 0; put(line);
+              put(hook(base) ? "cutscene hook on\r\n" : "cutscene hook FAILED\r\n");
               for (;;) {
                   DWORD A = 0, B = 0, V = 0, M = 0, open = 0, t;
                   int raw = -1, st = 0;
@@ -1829,6 +1854,8 @@ jobs:
                   if (ok((void *)mg, 4)) M = *(DWORD *)mg;
                   if (M && ok((void *)(M + 0x168), 4)) open = *(DWORD *)(M + 0x168);
                   if (st && open > 0 && open < 64) st |= 0x10;   /* a game screen or cutscene is up */
+                  if (!st) cuts = 0;
+                  else if (cuts > 0 && (st & 0x10)) st |= 0x20;   /* and it is a cutscene */
                   if (st != last || raw != lastraw) {
                       DWORD w; BYTE b = (BYTE)st; int i;
                       last = st; lastraw = raw;
