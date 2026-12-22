@@ -1812,11 +1812,15 @@ jobs:
              which adds both kinds into one count. thiscall with two stack arguments = fastcall with a spare EDX. */
           typedef DWORD (__fastcall *listener)(void *, void *, const char *, DWORD);
           static listener game_listener;
-          static volatile long cuts = 0;
+          static volatile long cuts = 0, menus = 0, mend = 0;   /* v313: a menu wins over a cutscene; v314: mission-end screen */
 
           static DWORD __fastcall on_event(void *self, void *edx, const char *name, DWORD arg) {
               if (name && !lstrcmpA(name, "igcs_enter")) cuts++;
               else if (name && !lstrcmpA(name, "igcs_leave") && cuts > 0) cuts--;
+              else if (name && !lstrcmpA(name, "ingamemenu_enter")) menus++;
+              else if (name && !lstrcmpA(name, "ingamemenu_leave") && menus > 0) menus--;
+              else if (name && !lstrcmpA(name, "missionend")) mend = 1;
+              if (name && (!lstrcmpA(name, "igcs_leave") || !lstrcmpA(name, "ingamemenu_leave")) && !cuts && !menus) mend = 0;
               return game_listener(self, edx, name, arg);
           }
 
@@ -1838,6 +1842,7 @@ jobs:
               DWORD vg = base + (0x8AC438 - 0x400000);
               DWORD mg = base + (0x8AC588 - 0x400000);
               int last = -1, lastraw = -1;
+              DWORD lastopen = 0;
               char line[256];
               char *o;
               (void)arg;
@@ -1854,11 +1859,14 @@ jobs:
                   if (ok((void *)mg, 4)) M = *(DWORD *)mg;
                   if (M && ok((void *)(M + 0x168), 4)) open = *(DWORD *)(M + 0x168);
                   if (st && open > 0 && open < 64) st |= 0x10;   /* a game screen or cutscene is up */
-                  if (!st) cuts = 0;
-                  else if (cuts > 0 && (st & 0x10)) st |= 0x20;   /* and it is a cutscene */
-                  if (st != last || raw != lastraw) {
+                  if (!st) cuts = menus = mend = 0;
+                  else if (st & 0x10) {
+                      if (cuts > 0) st |= 0x20;    /* a cutscene */
+                      if (menus > 0 || mend) st |= 0x40;   /* a menu, also when it sits over a cutscene */
+                  }
+                  if (st != last || raw != lastraw || open != lastopen) {
                       DWORD w; BYTE b = (BYTE)st; int i;
-                      last = st; lastraw = raw;
+                      last = st; lastraw = raw; lastopen = open;
                       if (bin != INVALID_HANDLE_VALUE) { SetFilePointer(bin, 0, NULL, FILE_BEGIN); WriteFile(bin, &b, 1, &w, NULL); }
                       t = GetTickCount();
                       o = line; lstrcpyA(o, "t="); o += 2; o = hex(o, t, 8);
