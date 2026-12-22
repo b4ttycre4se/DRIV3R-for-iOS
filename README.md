@@ -75,6 +75,7 @@ It takes a while and needs about **9 GB of free storage**. Use Wi-Fi, keep the p
 - An iPhone or iPad on **iOS 18 or later**. Only the iPhone 14 Pro Max has been tested.
 - **JIT enabled.** The app does not enable it for you. If you use StikDebug inside LiveContainer, turn on **Use LiveContainer's Bundle ID**.
 - The game files described above.
+- If you’re using LiveContainer and can’t select your ISO folder, hold down the IPA in LiveContainer, enable Fix File Picker, then try selecting the ISO again.
 - About **9 GB of free storage** and an internet connection for the first install.
 
 ## Installing
